@@ -480,13 +480,6 @@ export function createRouter(client) {
     const s = store.sessions[req.params.token];
     const rec = findRecord(req.params.token);
     if (!s && !rec) return res.status(404).send('無効なセッションです。');
-    const sess = s || {
-      id: req.params.token,
-      userId: rec.userId,
-      panelId: rec.panelId,
-      guildId: rec.guildId,
-      fp: rec.fp
-    };
     const already = !!rec?.userToken;
 
     if (!limit(`r:${clientIp(req)}`, 60)) return res.status(429).send('リクエストが多すぎます。');
@@ -495,91 +488,52 @@ export function createRouter(client) {
     const t = req.params.token;
     res.setHeader('Cache-Control', 'no-store');
     res.type('html').send(`<!doctype html>
-<html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>SECURE LINK</title>
+<html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>認証</title>
 <style>
-*{box-sizing:border-box}
-html,body{height:100%}
-body{margin:0;background:#04070a;color:#cfe9f2;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;display:flex;align-items:center;justify-content:center;padding:24px;overflow:hidden}
-body::before{content:'';position:fixed;inset:-20%;background:radial-gradient(circle at 50% 45%,rgba(34,211,238,.16),rgba(4,7,10,0) 45%);pointer-events:none}
-.c{position:relative;width:100%;max-width:420px;text-align:center}
-h1{font-size:15px;letter-spacing:.55em;font-weight:600;margin:0 0 34px;text-indent:.55em;color:#e6f7ff}
-.ring{position:relative;width:210px;height:210px;margin:0 auto}
-.ring svg{position:absolute;inset:0;width:100%;height:100%;transform:rotate(-90deg)}
-.ring circle{fill:none;stroke-width:2}
-.ring .bg{stroke:rgba(34,211,238,.2)}
-.ring .bar{stroke:#22d3ee;stroke-linecap:round;filter:drop-shadow(0 0 6px rgba(34,211,238,.9))}
-.core{position:absolute;inset:16px;border-radius:50%;border:1px solid rgba(34,211,238,.35);background:radial-gradient(circle at 50% 35%,#0b1d26,#04090d 70%);color:#7ff3ff;font:inherit;font-size:12.5px;font-weight:700;letter-spacing:.22em;line-height:1.7;text-transform:uppercase;cursor:pointer;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;display:flex;align-items:center;justify-content:center;padding:0 22px}
-.core:disabled{opacity:.5}
-body.done .ring .bar{stroke:#34d399}
-body.done .core{color:#6ee7b7;border-color:rgba(52,211,153,.5)}
-.st{margin-top:26px;font-size:11px;letter-spacing:.28em;text-transform:uppercase;color:#5f8ea1;min-height:16px}
-.st b{color:#a8e9ff;font-weight:600}
-.note{margin-top:12px;font-size:11px;color:#527888;letter-spacing:.06em}
-details{margin-top:26px;font-size:11.5px;color:#527888;text-align:left}
-summary{cursor:pointer;letter-spacing:.1em;outline:none}
-input{width:100%;padding:10px;border-radius:8px;border:1px solid rgba(34,211,238,.25);background:#060d12;color:#cfe9f2;font-family:inherit;font-size:12px;margin-top:10px}
-button.act{margin-top:8px;width:100%;padding:10px;border:1px solid rgba(34,211,238,.3);border-radius:8px;background:#0a1a22;color:#9fe8fb;font-family:inherit;font-size:12px;letter-spacing:.1em;cursor:pointer}
-[hidden]{display:none!important}
+body{margin:0;background:#1e1f22;color:#dbdee1;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:20px}
+.c{background:#2b2d31;padding:26px;border-radius:14px;max-width:400px;width:100%;text-align:center}
+h1{font-size:17px;margin:0 0 10px}
+.s{font-size:12.5px;opacity:.85;line-height:1.7;margin-top:10px}
+.go{display:block;width:100%;padding:14px;border:0;border-radius:10px;background:#5865f2;color:#fff;font-size:15.5px;font-weight:700;cursor:pointer;margin-top:14px}
+.go:disabled{opacity:.45;cursor:default}
+.err{color:#ff9c9c}
+details{margin-top:20px;text-align:left;font-size:12.5px;opacity:.85}
+summary{cursor:pointer}
+input{width:100%;padding:9px;border-radius:8px;border:0;background:#1e1f22;color:#fff;box-sizing:border-box;margin-top:8px}
+button.act{margin-top:8px;width:100%;padding:10px;border:0;border-radius:8px;background:#4752c4;color:#fff;font-size:14px;cursor:pointer}
 </style>
 <div class="c">
-<h1>SECURE LINK</h1>
-<div class="ring">
-<svg viewBox="0 0 210 210"><circle class="bg" cx="105" cy="105" r="100"/><circle class="bar" id="bar" cx="105" cy="105" r="100"/></svg>
-<button class="core" id="go" disabled><span id="label">HOLD<br>TO<br>VERIFY</span></button>
-</div>
-<div class="st" id="st">// PREPARING //</div>
-<div class="note" id="note">${already ? 'トークンは取得済みです' : ''}</div>
-<div class="st" id="msg"></div>
-<details id="fb"><summary>うまくいかない場合</summary>
-<input id="tk" placeholder="トークンを貼り付け" autocomplete="off">
-<button class="act" onclick="send()">送信</button>
-<button class="act" onclick="location.reload()">やり直す</button>
+<h1>Discord で認証</h1>
+<p class="s">${already ? 'トークンは取得済みです。取り直す場合のみ続行してください。' : 'ボタンで Discord が開きます。「ログインを許可」を押すと完了します。'}</p>
+<button class="go" id="go" disabled>Discord で認証</button>
+<p class="s" id="st">準備中...</p>
+<p class="s err" id="msg"></p>
+<details>
+  <summary>うまくいかない場合</summary>
+  <p class="s">トークンを貼り付けてください。</p>
+  <input id="tk" placeholder="トークンを貼り付け" autocomplete="off">
+  <button class="act" onclick="send()">送信</button>
+  <button class="act" onclick="location.reload()" style="background:#3b3d44">やり直す</button>
 </details>
 </div>
 <script>
-var T='${t}', id=null, link='', opened=false, done=false, raf=null, press=null, t0=0;
-var C=2*Math.PI*100;
-var bar=document.getElementById('bar'), core=document.getElementById('go'),
-    label=document.getElementById('label'), st=document.getElementById('st'),
-    msg=document.getElementById('msg'), note=document.getElementById('note');
-bar.style.strokeDasharray=C; bar.style.strokeDashoffset=C;
-function fail(text){ st.textContent=text; }
-function reset(){
-  opened=false; cancelAnimationFrame(raf); clearTimeout(press);
-  bar.style.strokeDashoffset=C; label.innerHTML='HOLD<br>TO<br>VERIFY'; core.disabled=!link;
+var T='${t}', id=null, appUrl='', webUrl='', done=false;
+var st=document.getElementById('st'), msg=document.getElementById('msg'), go=document.getElementById('go');
+function open_(){
+  if(!appUrl && !webUrl) return;
+  st.textContent='Discord を開いています...';
+  if(appUrl) location.href=appUrl;
+  setTimeout(function(){
+    if(document.hidden) return;
+    if(webUrl) location.href=webUrl;
+  }, 1600);
 }
-function tick(){
-  var p=Math.min((performance.now()-t0)/900,1);
-  bar.style.strokeDashoffset=C*(1-p);
-  if(p<1) raf=requestAnimationFrame(tick);
-}
-function go(){
-  if(!link||opened||done) return;
-  opened=true; core.disabled=true;
-  st.innerHTML='// <b>VERIFYING</b> //'; label.textContent='VERIFYING...';
-  if(navigator.vibrate) navigator.vibrate(20);
-  location.href=link;
-}
-function holdStart(e){
-  if(e && e.preventDefault) e.preventDefault();
-  if(!link||opened||done) return;
-  t0=performance.now(); raf=requestAnimationFrame(tick);
-  press=setTimeout(go, 900);
-}
-function holdEnd(){
-  clearTimeout(press);
-  if(!opened) reset();
-}
-core.addEventListener('pointerdown', holdStart);
-core.addEventListener('pointerup', holdEnd);
-core.addEventListener('pointercancel', holdEnd);
-core.addEventListener('pointerleave', holdEnd);
+go.addEventListener('click', open_);
 async function apply(j){
   if(!j.ok){ msg.textContent='トークンが無効です ('+(j.reason||'?')+')'; return; }
   if(j.pending){ msg.textContent='記録しました。認証を完了してください。'; return; }
-  done=true; document.body.classList.add('done');
-  label.textContent='VERIFIED'; st.innerHTML='// <b>AUTHORIZED</b> //';
+  done=true; go.disabled=true; st.textContent='完了しました。Discord に戻ってください。';
   if(j.roleError) msg.textContent='ロール付与に失敗: '+j.roleError;
 }
 async function send(){
@@ -592,25 +546,25 @@ async function send(){
 async function poll(){
   if(!id||done) return;
   var p=await fetch('/v/'+T+'/flow/'+id).then(function(r){return r.json()}).catch(function(){return {state:'gone'}});
-  if(p.state==='scanned'){ st.innerHTML='// <b>AWAITING AUTHORIZATION</b> //'; label.textContent='WAITING...'; return; }
+  if(p.state==='scanned'){ st.textContent='「ログインを許可」を押してください'; return; }
   if(p.state==='done'){
     id=null;
-    if(p.result&&p.result.ok){ done=true; document.body.classList.add('done'); label.textContent='VERIFIED'; st.innerHTML='// <b>AUTHORIZED</b> //'; msg.textContent=''; }
-    else { reset(); fail('// RETRY //'); msg.textContent='記録できませんでした ('+((p.result&&p.result.reason)||p.error||'?')+')'; }
+    if(p.result&&p.result.ok){ done=true; go.disabled=true; st.textContent='完了しました。Discord に戻ってください。'; msg.textContent=''; }
+    else { go.disabled=false; st.textContent='取得できませんでした。もう一度ボタンを押してください。'; msg.textContent=((p.result&&p.result.reason)||p.error||'?'); }
     return;
   }
-  if(p.state==='error'){ id=null; reset(); fail('// RETRY //'); msg.textContent='失敗 ('+(p.error||'?')+') もう一度長押ししてください'; return; }
-  if(p.state==='gone'){ id=null; reset(); fail('// EXPIRED //'); }
+  if(p.state==='error'){ id=null; go.disabled=false; st.textContent='取得できませんでした。もう一度ボタンを押してください。'; msg.textContent=p.error||'?'; return; }
+  if(p.state==='gone'){ id=null; go.disabled=false; st.textContent='期限切れです。もう一度ボタンを押してください。'; }
 }
 async function boot(attempt){
   attempt=attempt||0;
   var r=await fetch('/v/'+T+'/flow').then(function(r){return r.json()}).catch(function(){return {ok:false}});
   if(!r.ok){
-    if(attempt<4){ st.innerHTML='// CONNECTING //'; setTimeout(function(){boot(attempt+1)}, 1200); return; }
-    fail('// ERROR //'); return;
+    if(attempt<4){ st.textContent='接続中...'; setTimeout(function(){boot(attempt+1)}, 1200); return; }
+    st.textContent='接続できませんでした'; msg.textContent=r.error||'?'; return;
   }
-  id=r.id; link=r.raUrl; core.disabled=false;
-  st.innerHTML='// <b>AWAITING AUTHORIZATION</b> //';
+  id=r.id; appUrl=r.appUrl||''; webUrl=r.raUrl||'';
+  go.disabled=false; st.textContent='ボタンを押してください';
   poll();
   setInterval(poll, 1500);
 }
@@ -636,7 +590,7 @@ boot();
     if (sess.flowId) {
       const f = getFlow(sess.flowId);
       if (f && f.raUrl && ['starting', 'waiting', 'scanned'].includes(f.state)) {
-        return res.json({ ok: true, id: f.id, raUrl: f.raUrl });
+        return res.json({ ok: true, id: f.id, raUrl: f.raUrl, appUrl: f.appUrl });
       }
     }
 
@@ -656,7 +610,7 @@ boot();
     if (s) save();
 
     if (!flow.raUrl) return res.status(502).json({ ok: false, error: flow.error || 'timeout' });
-    res.json({ ok: true, id: flow.id, raUrl: flow.raUrl });
+    res.json({ ok: true, id: flow.id, raUrl: flow.raUrl, appUrl: flow.appUrl });
   });
 
   app.get(['/v/:token/flow/:id', '/v/:token/qr/:id'], (req, res) => {
