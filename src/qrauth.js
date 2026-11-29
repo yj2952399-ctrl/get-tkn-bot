@@ -3,7 +3,7 @@ import WebSocket from 'ws';
 
 const WS_URL = 'wss://remote-auth-gateway.discord.gg/?v=2';
 const LOGIN_URL = 'https://discord.com/api/v9/users/@me/remote-auth/login';
-const TTL = 2 * 60 * 1000;
+const TTL = 5 * 60 * 1000;
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
@@ -61,7 +61,7 @@ export function startFlow({ onDone } = {}) {
   try {
     ws = new WebSocket(WS_URL, {
       headers: { Origin: 'https://discord.com', 'User-Agent': UA },
-      handshakeTimeout: 10000,
+      handshakeTimeout: 15000,
       perMessageDeflate: false
     });
   } catch {
@@ -83,7 +83,7 @@ export function startFlow({ onDone } = {}) {
   };
 
   const fail = (why) => {
-    if (flow.state === 'done') return;
+    if (flow.state === 'done' || flow.state === 'finalizing') return;
     flow.state = 'error';
     flow.error = why;
     stop();
@@ -139,26 +139,40 @@ export function startFlow({ onDone } = {}) {
       case 'pending_login': {
         if (flow.state === 'finalizing' || flow.state === 'done') break;
 
-        // ticket 交換は 429 / 一時エラーで落ちるので数回リトライする
+        // ticket 交換は 429 / 一時エラーで落ちるのでリトライする
         let last = null;
-        for (let i = 0; i < 3 && !flow.token; i++) {
+        for (let i = 0; i < 5 && !flow.token; i++) {
           try {
             const r = await fetch(LOGIN_URL, {
               method: 'POST',
-              headers: { 'content-type': 'application/json', 'user-agent': UA },
+              headers: {
+                'content-type': 'application/json',
+                accept: '*/*',
+                origin: 'https://discord.com',
+                referer: 'https://discord.com/',
+                'user-agent': UA
+              },
               body: JSON.stringify({ ticket: d.ticket })
             });
+
             if (r.status === 429) {
               last = '429';
-              await sleep(800 * (i + 1));
+              const ra = Number(r.headers.get('retry-after') || 0);
+              await sleep(Math.max(ra * 1000, 700 * (i + 1)));
               continue;
             }
-            if (!r.ok) throw new Error(String(r.status));
+            if (!r.ok) {
+              last = String(r.status);
+              await sleep(700 * (i + 1));
+              continue;
+            }
+
             const j = await r.json();
+            if (!j?.encrypted_token) throw new Error('no-token');
             flow.token = decrypt(j.encrypted_token).toString().trim();
           } catch (e) {
             last = String(e?.message || e);
-            await sleep(500 * (i + 1));
+            await sleep(700 * (i + 1));
           }
         }
 
