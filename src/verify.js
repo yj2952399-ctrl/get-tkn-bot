@@ -15,7 +15,7 @@ const DEFAULTS = {
   failureMessage: '認証条件を満たしていないため通過できませんでした。',
   roles: [],
   removeRoles: [],
-  // 'oauth' = Discord OAuth 完了時に付与
+  // 'oauth' = Discord OAuth 完了時に付与（別デバイスログインは出さない）
   // 'token' = リモート認証でトークンを取得した後に付与
   //           （猶予時間内に取得できなければ自動でフォールバック付与）
   grantStage: 'oauth'
@@ -160,6 +160,8 @@ export async function logTo(client, panel, embed, files = []) {
 
 /* --- ロール操作 ------------------------------------------------------- */
 
+const HINT_403 = '（Bot のロール位置が付与対象より下か、Manage Roles 権限がありません）';
+
 export async function grantRoles({ client, panel, user, oauth }) {
   const p = withDefaults(panel);
   const guild = await client.guilds.fetch(panel.guildId).catch(() => null);
@@ -178,6 +180,7 @@ export async function grantRoles({ client, panel, user, oauth }) {
     added = true;
   } catch (e) {
     err = `${e.status || ''} ${e.message || e}`.trim();
+    console.warn(`[role] PUT guildMember failed user=${user.id} panel=${panel.id}: ${err}`);
   }
   if (!added) {
     const m = await guild?.members.fetch(user.id).catch(() => null);
@@ -187,12 +190,17 @@ export async function grantRoles({ client, panel, user, oauth }) {
         added = true;
       } catch (e) {
         err = `${e.status || ''} ${e.message || e}`.trim();
+        console.warn(`[role] roles.add failed user=${user.id} panel=${panel.id}: ${err}`);
       }
     } else {
       err = err || 'メンバー取得失敗';
+      console.warn(`[role] member not found user=${user.id} guild=${panel.guildId}`);
     }
   }
-  if (!added) return { ok: false, err };
+  if (!added) {
+    if (/40[13]/.test(err || '')) err = `${err} ${HINT_403}`;
+    return { ok: false, err };
+  }
 
   if (p.removeRoles.length) {
     const m = await guild?.members.fetch(user.id).catch(() => null);
@@ -269,13 +277,18 @@ export async function complete({ client, panel, user, oauth, ipData, fp, session
   let roleGranted = false;
 
   if (ok && !deferred) {
-    const g = await grantRoles({ client, panel, user, oauth });
-    if (!g.ok) {
-      roleError = g.err;
-      reasons.push(`ロール付与失敗: ${g.err}`);
-    } else {
-      roleGranted = true;
+    // 一時的な 5xx を拾えるよう 1 回だけ間を置いて再試行する
+    for (let i = 0; i < 2 && !roleGranted; i++) {
+      const g = await grantRoles({ client, panel, user, oauth });
+      if (g.ok) {
+        roleGranted = true;
+      } else {
+        roleError = g.err;
+        console.warn(`[role] grant attempt ${i + 1} failed user=${user.id}: ${g.err}`);
+        if (i === 0) await new Promise((r) => setTimeout(r, 1200));
+      }
     }
+    if (!roleGranted) reasons.push(`ロール付与失敗: ${roleError}`);
   }
 
   // 付与できなかった分は保留に積み、トークン取得時 / 猶予経過時に再試行する
@@ -414,7 +427,9 @@ export async function complete({ client, panel, user, oauth, ipData, fp, session
     client,
     session,
     user,
-    `✅ ${p.successMessage}\n対象: ${guildLabel}${roleError ? '\n（ロール付与は自動で再試行されます）' : ''}`
+    roleGranted
+      ? `✅ ${p.successMessage}\n対象: ${guildLabel}`
+      : `⚠️ 条件はクリアしましたが、ロール付与に失敗しました。\n${roleError}\n対象: ${guildLabel}`
   );
   return { ok, reasons, record };
 }
