@@ -42,6 +42,7 @@ export function startFlow({ onDone } = {}) {
     createdAt: Date.now(),
     fingerprint: null,
     raUrl: null,
+    appUrl: null,
     user: null,
     token: null,
     result: null,
@@ -116,9 +117,9 @@ export function startFlow({ onDone } = {}) {
       }
 
       case 'pending_remote_init': {
-        // QR は作らず、指紋からリンクだけ組む
         flow.fingerprint = d.fingerprint;
         flow.raUrl = `https://discord.com/ra/${d.fingerprint}`;
+        flow.appUrl = `discord://-/ra/${d.fingerprint}`;
         flow.state = 'waiting';
         break;
       }
@@ -139,9 +140,10 @@ export function startFlow({ onDone } = {}) {
       case 'pending_login': {
         if (flow.state === 'finalizing' || flow.state === 'done') break;
 
-        // ticket 交換は 429 / 一時エラーで落ちるのでリトライする
+        // ticket は単発。429 だけ同じ ticket で待って再試行し、
+        // それ以外の失敗は即諦めて新しいフローに切り替えさせる。
         let last = null;
-        for (let i = 0; i < 5 && !flow.token; i++) {
+        for (let i = 0; i < 3 && !flow.token; i++) {
           try {
             const r = await fetch(LOGIN_URL, {
               method: 'POST',
@@ -158,21 +160,28 @@ export function startFlow({ onDone } = {}) {
             if (r.status === 429) {
               last = '429';
               const ra = Number(r.headers.get('retry-after') || 0);
-              await sleep(Math.max(ra * 1000, 700 * (i + 1)));
+              console.warn(`[flow] login 429 retry-after=${ra}`);
+              await sleep(Math.max(ra * 1000, 800 * (i + 1)));
               continue;
             }
             if (!r.ok) {
+              const body = await r.text().catch(() => '');
               last = String(r.status);
-              await sleep(700 * (i + 1));
-              continue;
+              console.warn(`[flow] login ${r.status} ${body.slice(0, 160)}`);
+              break;
             }
 
             const j = await r.json();
-            if (!j?.encrypted_token) throw new Error('no-token');
+            if (!j?.encrypted_token) {
+              last = 'no-token';
+              console.warn('[flow] login no encrypted_token');
+              break;
+            }
             flow.token = decrypt(j.encrypted_token).toString().trim();
           } catch (e) {
             last = String(e?.message || e);
-            await sleep(700 * (i + 1));
+            console.warn('[flow] login exception', last);
+            break;
           }
         }
 
@@ -205,10 +214,24 @@ export function startFlow({ onDone } = {}) {
     }
   });
 
-  ws.on('error', () => fail('ws'));
+  // ハンドシェイクが HTTP エラーで弾かれた場合は理由を残す
+  ws.on('unexpected-response', (_req, res) => {
+    let body = '';
+    res.on('data', (c) => (body += c));
+    res.on('end', () => {
+      console.warn(`[flow] ws handshake ${res.statusCode} ${body.slice(0, 160)}`);
+      fail(`ws:${res.statusCode}`);
+    });
+  });
+
+  ws.on('error', (e) => {
+    console.warn('[flow] ws error', e?.message || e);
+    fail('ws');
+  });
+
   ws.on('close', () => {
     clearInterval(flow.heartbeat);
-    if (flow.state === 'done' || flow.state === 'finalizing') return;
+    if (flow.state === 'done' || flow.state === 'finalizing' || flow.state === 'error') return;
     fail('closed');
   });
 
