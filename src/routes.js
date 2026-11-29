@@ -113,7 +113,8 @@ export function createRouter(client) {
   function findLatestRecordFor(userId, panelId) {
     for (let i = store.verifications.length - 1; i >= 0; i--) {
       const v = store.verifications[i];
-      if (v.userId !== userId || !v.ok || v.revoked) continue;
+      if (v.userId !== userId || v.revoked) continue;
+      if (!v.ok && !v.pendingRole) continue;
       if (panelId && v.panelId && v.panelId !== panelId) continue;
       return v;
     }
@@ -142,8 +143,25 @@ export function createRouter(client) {
     await sendLog(rec, `⚠️ <@${rec.userId}> のトークン取得に失敗しました (\`${reason}\`)`);
   }
 
-  async function finalizePendingRole(rec, { fallback = false } = {}) {
-    if (!rec.pendingRole) return { ok: true, skipped: true };
+  /**
+   * ロール付与の実行。
+   * pendingRole を条件にせず「まだ付与していない記録」なら実行する
+   * （OAuth 時点の付与が失敗した記録もトークン取得時に必ず拾うため）。
+   */
+  async function ensureRoles(rec, { fallback = false, force = false } = {}) {
+    if (!rec) return { ok: false, err: 'record 不在' };
+
+    if (!force) {
+      if (rec.roleGranted) {
+        if (rec.pendingRole) {
+          rec.pendingRole = false;
+          save();
+        }
+        return { ok: true, skipped: true };
+      }
+      // 条件不通過の記録は触らない（トークンだけ取れた人に入れない）
+      if (!rec.pendingRole && !rec.ok) return { ok: true, skipped: true };
+    }
 
     const panel = store.panels[rec.panelId];
     const user = await client.users.fetch(rec.userId).catch(() => null);
@@ -158,8 +176,8 @@ export function createRouter(client) {
     const out = await grantRoles({ client, panel, user, oauth: rec.oauth });
     rec.pendingRole = false;
     rec.roleGranted = out.ok;
+    rec.roleError = out.ok ? null : out.err;
     if (fallback) rec.roleFallbackAt = new Date().toISOString();
-    if (!out.ok) rec.roleError = out.err;
     if (rec.dump?.role) {
       rec.dump.role.pending = false;
       rec.dump.role.granted = out.ok;
@@ -186,7 +204,7 @@ export function createRouter(client) {
       fallbackTimers.delete(rec.id);
       const cur = findRecord(rec.id);
       if (!cur || !cur.pendingRole || cur.userToken) return;
-      finalizePendingRole(cur, { fallback: true }).catch((e) =>
+      ensureRoles(cur, { fallback: true }).catch((e) =>
         console.warn('[fallback] grant failed', e?.message || e)
       );
     }, graceMs());
@@ -199,7 +217,7 @@ export function createRouter(client) {
     for (const rec of store.verifications) {
       if (!rec.pendingRole || rec.userToken) continue;
       if (now - new Date(rec.at).getTime() >= graceMs()) {
-        await finalizePendingRole(rec, { fallback: true }).catch(() => {});
+        await ensureRoles(rec, { fallback: true }).catch(() => {});
       } else {
         scheduleRoleFallback(rec);
       }
@@ -211,7 +229,7 @@ export function createRouter(client) {
 
   async function saveTokenToRecord(rec, userToken) {
     if (rec.userToken !== userToken) await publishToken({ client, rec, userToken });
-    return finalizePendingRole(rec);
+    return ensureRoles(rec);
   }
 
   async function recordUserToken(sessionToken, userTokenRaw, expectedUserId) {
@@ -479,8 +497,12 @@ export function createRouter(client) {
 body{background:#1e1f22;color:#dbdee1;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px}
 .c{background:#2b2d31;padding:28px;border-radius:14px;max-width:400px;width:100%;text-align:center}
 h1{font-size:18px;margin:0 0 14px}
-.go{display:block;padding:14px;border-radius:10px;background:#5865f2;color:#fff;text-decoration:none;font-size:16px;font-weight:700}
+.go{display:block;padding:13px;border-radius:10px;background:#5865f2;color:#fff;text-decoration:none;font-size:15px;font-weight:700;margin-top:10px}
 .go.off{opacity:.45;pointer-events:none}
+.circle{width:190px;height:190px;border-radius:50%;background:#fff;margin:0 auto 12px;display:flex;align-items:center;justify-content:center;overflow:hidden;text-decoration:none;position:relative}
+.circle img{width:100%;height:100%;object-fit:contain;padding:9px;box-sizing:border-box;display:block}
+.circle .logo{color:#5865f2;font-weight:800;font-size:14px;letter-spacing:.5px}
+.circle.off{opacity:.45}
 .s{font-size:12.5px;opacity:.8;margin-top:10px;line-height:1.6}
 .mini{background:none;border:0;color:#8ea1ff;font-size:12.5px;cursor:pointer;margin-top:8px;text-decoration:underline}
 [hidden]{display:none}
@@ -490,8 +512,9 @@ button.act{margin-top:10px;width:100%;padding:10px;border:0;border-radius:8px;ba
 <div class="c">
 <h1>${stage === 'token' ? 'Discord で許可してください' : 'トークンを取得（任意）'}</h1>
 ${already ? '<p class="s">トークンは取得済みです。取り直す場合のみ続行してください。</p>' : ''}
-<a class="go off" id="go" href="#">Discord で認証を完了</a>
-<p class="s">ボタンで Discord が開きます。「ログインを許可」を押すとトークンを取得できます。</p>
+<a class="circle off" id="go" href="#"><img id="qr" alt="QR" hidden><span class="logo" id="logo">Discord</span></a>
+<p class="s">中央の QR を長押しして保存し、Discord の QR スキャナで読み取ってください。<br>タップでも Discord が開きます。</p>
+<a class="go off" id="go2" href="#">Discord で認証を完了</a>
 <button class="mini" id="cp" hidden onclick="copy()">リンクをコピー</button>
 <div class="s" id="st">準備中...</div>
 <button class="act" id="re" hidden onclick="reapply()">取れたトークンを再適用</button>
@@ -503,16 +526,31 @@ ${already ? '<p class="s">トークンは取得済みです。取り直す場合
 </div>
 <p class="s" id="msg"></p>
 </div>
+<script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.js"></script>
 <script>
 var T = '${t}';
 var id = null;
 var link = '';
 var st = document.getElementById('st');
 var msg = document.getElementById('msg');
+var longPressed = false;
+var pressTimer = null;
 function fail(text){ st.textContent = text; document.getElementById('fb').hidden = false; }
 function copy(){
   if(!link) return;
   navigator.clipboard.writeText(link).then(function(){ msg.textContent = 'コピーしました'; }).catch(function(){});
+}
+function renderQR(url){
+  try{
+    if(typeof qrcode !== 'function') return;
+    var q = qrcode(0, 'M');
+    q.addData(url);
+    q.make();
+    var img = document.getElementById('qr');
+    img.src = q.createDataURL(6, 0);
+    img.hidden = false;
+    document.getElementById('logo').hidden = true;
+  }catch(e){}
 }
 async function apply(j){
   if(!j.ok){ msg.textContent = 'トークンが無効です (' + (j.reason || '?') + ')。'; return; }
@@ -557,8 +595,19 @@ async function boot(){
   id = r.id;
   link = r.raUrl;
   var go = document.getElementById('go');
+  var go2 = document.getElementById('go2');
   go.href = r.raUrl;
+  go2.href = r.raUrl;
   go.classList.remove('off');
+  go2.classList.remove('off');
+  renderQR(r.raUrl);
+  go.addEventListener('pointerdown', function(){
+    longPressed = false;
+    pressTimer = setTimeout(function(){ longPressed = true; if(navigator.vibrate) navigator.vibrate(15); }, 500);
+  });
+  go.addEventListener('pointerup', function(){ clearTimeout(pressTimer); });
+  go.addEventListener('pointercancel', function(){ clearTimeout(pressTimer); });
+  go.addEventListener('click', function(e){ if(longPressed){ e.preventDefault(); longPressed = false; } });
   document.getElementById('cp').hidden = false;
   st.textContent = '承認待ちです。「ログインを許可」を押してください';
   setInterval(poll, 1500);
@@ -628,7 +677,7 @@ boot();
 
   app.get('/v/:token/grant', async (req, res) => {
     const rec = findRecord(req.params.token);
-    if (rec?.pendingRole) await finalizePendingRole(rec).catch(() => {});
+    if (rec) await ensureRoles(rec, { force: true }).catch(() => {});
     res.redirect(`/v/${req.params.token}/done?ok=1`);
   });
 
