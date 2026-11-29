@@ -164,13 +164,6 @@ export function buildPanelMessage(panel) {
 
   if (panel.roles?.length) {
     e.addFields({ name: '付与ロール', value: panel.roles.map((r) => `<@&${r}>`).join(' ') });
-    e.addFields({
-      name: 'ロール付与タイミング',
-      value:
-        (panel.grantStage || 'oauth') === 'token'
-          ? `別デバイスでのログイン許可後に付与（未取得なら${Math.max(config.tokenGraceSeconds, 0)}秒でフォールバック）`
-          : 'Discord 認証（OAuth）完了時に付与'
-    });
   } else {
     e.addFields({ name: '付与ロール', value: '⚠️ 未設定（`/panel edit` の role1 で設定）' });
   }
