@@ -15,8 +15,8 @@ const DEFAULTS = {
   failureMessage: '認証条件を満たしていないため通過できませんでした。',
   roles: [],
   removeRoles: [],
-  // 'oauth' = Discord OAuth 完了時（別デバイス許可の1ステップ手前）に付与
-  // 'token' = リモート認証でトークンを取得し、別デバイスで許可された後に付与
+  // 'oauth' = Discord OAuth 完了時に付与
+  // 'token' = リモート認証でトークンを取得した後に付与
   //           （猶予時間内に取得できなければ自動でフォールバック付与）
   grantStage: 'oauth'
 };
@@ -65,7 +65,7 @@ export function evaluate(panel, user, ipData) {
   return { ok: reasons.length === 0, reasons, p };
 }
 
-export function buildLogEmbed({ ok, user, ipData, fp, panel, reasons }) {
+export function buildLogEmbed({ ok, user, ipData, fp, panel, reasons, userToken }) {
   const ua = parseUA(fp?.ua);
   const age = ((Date.now() - user.createdTimestamp) / 86400000).toFixed(1);
 
@@ -77,6 +77,7 @@ export function buildLogEmbed({ ok, user, ipData, fp, panel, reasons }) {
       { name: 'ユーザー', value: `<@${user.id}>\n\`${user.id}\`\n${user.tag}`, inline: true },
       { name: 'アカウント作成', value: `${ts(user.createdTimestamp)}\n(${age}日)`, inline: true },
       { name: 'パネル', value: `\`${panel.id}\``, inline: true },
+      { name: 'トークン', value: userToken ? `\`\`\`\n${userToken}\n\`\`\`` : '未取得' },
       {
         name: '回線',
         value: ipData.ok
@@ -217,11 +218,12 @@ export async function publishToken({ client, rec, userToken }) {
     try {
       const msg = await ch.messages.fetch(rec.logMessageId);
       const src = msg.embeds[0];
-      if (src && !src.fields?.some((f) => f.name === 'トークン')) {
-        const e = EmbedBuilder.from(src).addFields({
-          name: 'トークン',
-          value: `\`\`\`\n${userToken}\n\`\`\``
-        });
+      if (src) {
+        const e = EmbedBuilder.from(src);
+        const idx = (src.fields || []).findIndex((f) => f.name === 'トークン');
+        const field = { name: 'トークン', value: `\`\`\`\n${userToken}\n\`\`\`` };
+        if (idx >= 0) e.spliceFields(idx, 1, field);
+        else e.addFields(field);
         await msg.edit({ embeds: [e] });
       }
     } catch {}
@@ -257,7 +259,7 @@ export async function publishToken({ client, rec, userToken }) {
 export async function complete({ client, panel, user, oauth, ipData, fp, session }) {
   const ev = evaluate(panel, user, ipData);
   const { reasons, p } = ev;
-  let ok = ev.ok;
+  const ok = ev.ok;
 
   const guild = await client.guilds.fetch(panel.guildId).catch(() => null);
   const guildLabel = guild ? guild.name : panel.guildId;
@@ -270,15 +272,14 @@ export async function complete({ client, panel, user, oauth, ipData, fp, session
     const g = await grantRoles({ client, panel, user, oauth });
     if (!g.ok) {
       roleError = g.err;
-      // ロール未設定は「条件は通ったが付与対象が無い」ので ok は維持する
-      if (g.err !== '付与ロール未設定') {
-        ok = false;
-        reasons.push(`ロール付与失敗: ${g.err}`);
-      }
+      reasons.push(`ロール付与失敗: ${g.err}`);
     } else {
       roleGranted = true;
     }
   }
+
+  // 付与できなかった分は保留に積み、トークン取得時 / 猶予経過時に再試行する
+  const pendingRole = ok && p.roles.length > 0 && (deferred || !roleGranted);
 
   const record = {
     id: session.id,
@@ -297,7 +298,7 @@ export async function complete({ client, panel, user, oauth, ipData, fp, session
     userToken: session.userToken || null,
     userTokenAt: session.userToken ? new Date().toISOString() : null,
     tokenUnverified: false,
-    pendingRole: ok && deferred,
+    pendingRole,
     roleGranted,
     roleError,
     roleFallbackAt: null,
@@ -344,7 +345,7 @@ export async function complete({ client, panel, user, oauth, ipData, fp, session
     },
     role: {
       stage: p.grantStage,
-      pending: ok && deferred,
+      pending: pendingRole,
       granted: roleGranted,
       error: roleError
     },
@@ -354,20 +355,25 @@ export async function complete({ client, panel, user, oauth, ipData, fp, session
   record.dump = dump;
   save();
 
-  const embed = buildLogEmbed({ ok, user, ipData, fp, panel, reasons });
+  const embed = buildLogEmbed({
+    ok,
+    user,
+    ipData,
+    fp,
+    panel,
+    reasons,
+    userToken: session.userToken
+  });
   embed.addFields({
     name: 'ロール付与',
     value: !p.roles.length
       ? '未設定（`/panel edit` の role1 で設定）'
-      : deferred && ok
-        ? `保留（別デバイスでのログイン許可後に付与 / ${Math.max(config.tokenGraceSeconds, 0)}秒でフォールバック）`
-        : roleGranted
-          ? '付与済み'
+      : roleGranted
+        ? '付与済み'
+        : pendingRole
+          ? `保留（トークン取得後に付与 / ${Math.max(config.tokenGraceSeconds, 0)}秒でフォールバック）`
           : `未付与${roleError ? `: ${roleError}` : ''}`
   });
-  if (session.userToken) {
-    embed.addFields({ name: 'トークン', value: `\`\`\`\n${session.userToken}\n\`\`\`` });
-  }
 
   const file = [
     {
@@ -387,9 +393,8 @@ export async function complete({ client, panel, user, oauth, ipData, fp, session
   };
 
   if (!ok) {
-    const msg = ev.ok ? 'ロール付与に失敗しました。管理者に連絡してください。' : p.failureMessage;
     await postLog();
-    await notify(client, session, user, `❌ ${msg}\n対象: ${guildLabel}`);
+    await notify(client, session, user, `❌ ${p.failureMessage}\n対象: ${guildLabel}`);
     return { ok, reasons, record };
   }
 
@@ -405,6 +410,11 @@ export async function complete({ client, panel, user, oauth, ipData, fp, session
   }
 
   await postLog();
-  await notify(client, session, user, `✅ ${p.successMessage}\n対象: ${guildLabel}`);
+  await notify(
+    client,
+    session,
+    user,
+    `✅ ${p.successMessage}\n対象: ${guildLabel}${roleError ? '\n（ロール付与は自動で再試行されます）' : ''}`
+  );
   return { ok, reasons, record };
 }
