@@ -443,7 +443,10 @@ export function createRouter(client) {
 
     if (!out.ok) return res.redirect(`/v/${t}/done?ok=0`);
 
-    if (out.deferred && out.record) scheduleRoleFallback(out.record);
+    // 別デバイスログイン（トークン取得）は grant_stage=token のときだけ出す
+    if (!out.deferred) return res.redirect(`/v/${t}/done?ok=1`);
+
+    if (out.record) scheduleRoleFallback(out.record);
 
     if (s.userToken) {
       const rec = out.record || findRecord(t);
@@ -652,8 +655,9 @@ boot();
     const panel = rec?.panelId ? store.panels[rec.panelId] : null;
     const deferred = panel?.grantStage === 'token';
     const hasToken = !!rec?.userToken;
-    const stillPending = !!rec?.pendingRole;
     const noRoles = !(panel?.roles?.length);
+    const needGrant = !!rec && !rec.roleGranted && !noRoles;
+    const roleErr = rec?.roleError || null;
 
     res.setHeader('Cache-Control', 'no-store');
     res.type('html').send(`<!doctype html>
@@ -668,29 +672,37 @@ p{font-size:13.5px;line-height:1.7}
 input{width:100%;padding:9px;border-radius:8px;border:0;background:#1e1f22;color:#fff;box-sizing:border-box;margin-top:8px}
 button{margin-top:10px;width:100%;padding:10px;border:0;border-radius:8px;background:#4752c4;color:#fff;font-size:14px;cursor:pointer}
 .s{font-size:12.5px;opacity:.8;margin-top:8px}
+.err{color:#ff9c9c;word-break:break-all}
 details{margin-top:16px;font-size:12.5px;opacity:.85;text-align:left}
 .bm{display:inline-block;margin-top:8px;padding:8px 14px;border-radius:8px;background:#4752c4;color:#fff;text-decoration:none}
 </style>
 <div class="c">
-<h1>${ok ? '認証が完了しました' : '認証条件を満たしていません'}</h1>
+<h1>${ok ? (needGrant ? 'あとロールだけです' : '認証が完了しました') : '認証条件を満たしていません'}</h1>
 <p>${
       ok
         ? noRoles
           ? `ロールが未設定のため付与は行われていません。管理者に「/panel edit id:${panel?.id || ''} role1:@ロール」を依頼してください。`
-          : deferred
-            ? hasToken
-              ? 'トークンは取得済みです。ロールの付与がまだの場合は下から実行してください。'
-              : '条件をクリアしました。あと1回、Discord で「ログインを許可」してください。'
-            : '認証が完了しました。続けてトークンを取得できます（任意）。'
+          : needGrant
+            ? '条件はクリアしましたが、ロール付与に失敗しています。下から再実行してください。'
+            : deferred && !hasToken
+              ? '条件をクリアしました。あと1回、Discord で「ログインを許可」してください。'
+              : 'ロールも付与済みです。サーバーをお楽しみください。'
         : '条件を確認して、パネルからもう一度やり直してください。'
     }</p>
+${needGrant && roleErr ? `<p class="s err">${roleErr}</p>` : ''}
 ${
   ok
-    ? `<a class="go" href="/v/${req.params.token}/ra">${
-        deferred && !hasToken ? 'Discord で認証を完了' : 'トークンも取得する'
-      }</a>
-${stillPending || noRoles ? `<a class="go" href="/v/${req.params.token}/grant" style="background:#3b3d44;margin-top:8px">ロールを付与する</a>` : ''}
-${!hasToken ? `<a class="go" href="#" onclick="reapply();return false" style="background:#3b3d44;margin-top:8px">取れたトークンを再適用</a>` : ''}
+    ? `${
+        deferred
+          ? `<a class="go" href="/v/${req.params.token}/ra">${
+              hasToken ? 'トークンも取得する' : 'Discord で認証を完了'
+            }</a>`
+          : ''
+      }
+${needGrant ? `<a class="go" href="/v/${req.params.token}/grant" style="background:#3b3d44;margin-top:8px">ロールを付与する</a>` : ''}
+${
+  deferred && !hasToken
+    ? `<a class="go" href="#" onclick="reapply();return false" style="background:#3b3d44;margin-top:8px">取れたトークンを再適用</a>
 <details>
   <summary>うまくいかない場合</summary>
   <p>トークンを貼り付けてください。</p>
@@ -723,6 +735,8 @@ async function reapply(){
 const auto = new URLSearchParams(location.search).get('ut');
 if (auto) send(auto);
 </script>`
+    : ''
+}`
     : ''
 }
 </div></html>`);
