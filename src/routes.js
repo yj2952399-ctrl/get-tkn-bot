@@ -1,3 +1,13 @@
+/**
+ * 変更点:
+ *  - ensureRoles(): pendingRole を条件にせず「ok かつ未付与」なら必ず実行
+ *  - 付与失敗は roleAttempts で管理し、無限リトライを防止
+ *  - recordUserToken(): 形式判定で落とさず、API 検証を優先。
+ *    形式が想定外でも所有者が確認できれば受理する
+ *  - トークンは normalizeToken() で正規化（空白/改行/引用符/Bearer）
+ *  - 非同期ハンドラをラップして unhandled rejection でリクエストが
+ *    固まらないようにする
+ */
 import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -12,6 +22,7 @@ import {
   sha256,
   parseUA,
   looksLikeToken,
+  normalizeToken,
   tokenUserId
 } from './util.js';
 import { lookupIp } from './ip.js';
@@ -23,7 +34,10 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(__dirname, '../public');
 const page = fs.readFileSync(path.join(PUBLIC, 'verify.html'), 'utf8');
 
+const MAX_BG_ATTEMPTS = 6;
 const graceMs = () => Math.max(config.tokenGraceSeconds, 0) * 1000;
+
+const ah = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 
 function bookmarklet(token) {
   const dest = `${config.baseUrl}/v/${token}/done?ok=1&ut=`;
@@ -114,7 +128,7 @@ export function createRouter(client) {
     for (let i = store.verifications.length - 1; i >= 0; i--) {
       const v = store.verifications[i];
       if (v.userId !== userId || v.revoked) continue;
-      if (!v.ok && !v.pendingRole) continue;
+      if (!v.ok) continue;
       if (panelId && v.panelId && v.panelId !== panelId) continue;
       return v;
     }
@@ -145,41 +159,56 @@ export function createRouter(client) {
 
   /**
    * ロール付与の実行。
-   * pendingRole を条件にせず「まだ付与していない記録」なら実行する
-   * （OAuth 時点の付与が失敗した記録もトークン取得時に必ず拾うため）。
+   * pendingRole は「トークン待ち」の目印に過ぎないので、条件にしない。
+   * 「条件通過済み かつ 未付与」なら必ず試す（付与ロールを後から設定した
+   * 記録も拾えるようにするため）。force は /panel grant など手動実行用。
    */
   async function ensureRoles(rec, { fallback = false, force = false } = {}) {
     if (!rec) return { ok: false, err: 'record 不在' };
 
-    if (!force) {
-      if (rec.roleGranted) {
-        if (rec.pendingRole) {
-          rec.pendingRole = false;
-          save();
-        }
-        return { ok: true, skipped: true };
+    if (rec.roleGranted) {
+      if (rec.pendingRole) {
+        rec.pendingRole = false;
+        save();
       }
-      // 条件不通過の記録は触らない（トークンだけ取れた人に入れない）
-      if (!rec.pendingRole && !rec.ok) return { ok: true, skipped: true };
+      return { ok: true, skipped: true };
     }
 
+    // 条件不通過の記録は触らない
+    if (!force && !rec.ok) return { ok: true, skipped: true };
+
     const panel = store.panels[rec.panelId];
-    const user = await client.users.fetch(rec.userId).catch(() => null);
-    if (!panel || !user) {
+    if (!panel) {
       rec.pendingRole = false;
-      rec.roleGranted = false;
-      rec.roleError = 'panel/user 不在';
+      rec.roleError = 'panel 不在';
       save();
       return { ok: false, err: rec.roleError };
     }
 
+    if (!(panel.roles?.length)) {
+      rec.pendingRole = true;
+      rec.roleError = '付与ロール未設定';
+      save();
+      return { ok: false, err: rec.roleError };
+    }
+
+    const user = await client.users.fetch(rec.userId).catch(() => null);
+    if (!user) {
+      rec.pendingRole = false;
+      rec.roleError = 'user 不在';
+      save();
+      return { ok: false, err: rec.roleError };
+    }
+
+    rec.roleAttempts = (rec.roleAttempts || 0) + 1;
+
     const out = await grantRoles({ client, panel, user, oauth: rec.oauth });
-    rec.pendingRole = false;
+    rec.pendingRole = out.ok ? false : true;
     rec.roleGranted = out.ok;
     rec.roleError = out.ok ? null : out.err;
     if (fallback) rec.roleFallbackAt = new Date().toISOString();
     if (rec.dump?.role) {
-      rec.dump.role.pending = false;
+      rec.dump.role.pending = rec.pendingRole;
       rec.dump.role.granted = out.ok;
       rec.dump.role.error = out.err || null;
       rec.dump.role.fallback = fallback;
@@ -203,7 +232,7 @@ export function createRouter(client) {
     const timer = setTimeout(() => {
       fallbackTimers.delete(rec.id);
       const cur = findRecord(rec.id);
-      if (!cur || !cur.pendingRole || cur.userToken) return;
+      if (!cur || cur.roleGranted || !cur.ok || cur.userToken) return;
       ensureRoles(cur, { fallback: true }).catch((e) =>
         console.warn('[fallback] grant failed', e?.message || e)
       );
@@ -215,12 +244,16 @@ export function createRouter(client) {
   async function sweepPendingRoles() {
     const now = Date.now();
     for (const rec of store.verifications) {
-      if (!rec.pendingRole || rec.userToken) continue;
-      if (now - new Date(rec.at).getTime() >= graceMs()) {
-        await ensureRoles(rec, { fallback: true }).catch(() => {});
-      } else {
+      if (rec.roleGranted || !rec.ok) continue;
+      const attempts = rec.roleAttempts || 0;
+      const waitingToken = rec.pendingRole && !rec.userToken;
+
+      if (waitingToken && now - new Date(rec.at).getTime() < graceMs()) {
         scheduleRoleFallback(rec);
+        continue;
       }
+      if (attempts >= MAX_BG_ATTEMPTS) continue;
+      await ensureRoles(rec, { fallback: true }).catch(() => {});
     }
   }
 
@@ -233,12 +266,8 @@ export function createRouter(client) {
   }
 
   async function recordUserToken(sessionToken, userTokenRaw, expectedUserId) {
-    const userToken = String(userTokenRaw || '').trim();
-
-    if (!looksLikeToken(userToken)) {
-      console.warn(`[token] format ng len=${userToken.length} session=${sessionToken}`);
-      return { ok: false, reason: 'format' };
-    }
+    const userToken = normalizeToken(userTokenRaw);
+    if (!userToken) return { ok: false, reason: 'empty' };
 
     const s = store.sessions[sessionToken];
     const localId = tokenUserId(userToken);
@@ -258,18 +287,25 @@ export function createRouter(client) {
       return { ok: false, reason: 'mismatch' };
     }
 
-    let unverified = !localId;
+    // 形式が想定外でも API で本人確認できれば受理する
+    let unverified = !looksLikeToken(userToken);
     try {
       const me = await apiWith(userToken, '/users/@me', false);
       if (me?.id && owner && me.id !== owner) {
         if (rec) await notifyTokenFailure(rec, `mismatch (${me.id})`);
         return { ok: false, reason: 'mismatch' };
       }
+      if (me?.id) unverified = false;
     } catch (e) {
       const status = e?.status ?? 0;
-      if (status === 401) {
-        if (rec) await notifyTokenFailure(rec, 'invalid (401)');
+      if (status === 401 || status === 403) {
+        if (rec) await notifyTokenFailure(rec, `invalid (${status})`);
         return { ok: false, reason: 'invalid' };
+      }
+      if (!looksLikeToken(userToken)) {
+        console.warn(`[token] rejected len=${userToken.length} session=${sessionToken}`);
+        if (rec) await notifyTokenFailure(rec, 'format');
+        return { ok: false, reason: 'format' };
       }
       console.warn(`[token] unverified session=${sessionToken} status=${status}: ${e?.message || e}`);
       unverified = true;
@@ -361,7 +397,7 @@ export function createRouter(client) {
     res.json({ ok: true, hash: s.fp.hash });
   });
 
-  app.get('/oauth/start', async (req, res) => {
+  app.get('/oauth/start', ah(async (req, res) => {
     const s = store.sessions[req.query.t];
     if (!s) return res.status(404).send('無効なセッションです。');
     if (!limit(`s:${clientIp(req)}`, 20)) return res.status(429).send('リクエストが多すぎます。');
@@ -388,9 +424,9 @@ export function createRouter(client) {
     s.state = `${s.id}.${sign(s.id)}`;
     save();
     res.redirect(authorizeUrl(s.state));
-  });
+  }));
 
-  app.get('/oauth/callback', async (req, res) => {
+  app.get('/oauth/callback', ah(async (req, res) => {
     const { code, state, error } = req.query;
     if (error || !code) return res.redirect('/error.html?e=denied');
 
@@ -457,7 +493,7 @@ export function createRouter(client) {
       }
     }
     res.redirect(`/v/${t}/ra`);
-  });
+  }));
 
   function spawnFlow(sessionToken, session) {
     return startFlow({
@@ -479,7 +515,7 @@ export function createRouter(client) {
     });
   }
 
-  app.get('/v/:token/ra', async (req, res) => {
+  app.get('/v/:token/ra', ah(async (req, res) => {
     const s = store.sessions[req.params.token];
     const rec = findRecord(req.params.token);
     if (!s && !rec) return res.status(404).send('無効なセッションです。');
@@ -575,9 +611,9 @@ document.addEventListener('pageshow', function(){ if(id&&!done) poll(); });
 document.addEventListener('visibilitychange', function(){ if(!document.hidden&&id&&!done) poll(); });
 boot();
 </script>`);
-  });
+  }));
 
-  app.get(['/v/:token/flow', '/v/:token/qr'], async (req, res) => {
+  app.get(['/v/:token/flow', '/v/:token/qr'], ah(async (req, res) => {
     const s = store.sessions[req.params.token];
     const rec = findRecord(req.params.token);
     if (!s && !rec) return res.status(404).json({ ok: false });
@@ -614,7 +650,7 @@ boot();
 
     if (!flow.raUrl) return res.status(502).json({ ok: false, error: flow.error || 'timeout' });
     res.json({ ok: true, id: flow.id, raUrl: flow.raUrl, appUrl: flow.appUrl });
-  });
+  }));
 
   app.get(['/v/:token/flow/:id', '/v/:token/qr/:id'], (req, res) => {
     const flow = getFlow(req.params.id);
@@ -622,7 +658,7 @@ boot();
     res.json({ state: flow.state, user: flow.user, result: flow.result, error: flow.error });
   });
 
-  app.post('/v/:token/reapply', async (req, res) => {
+  app.post('/v/:token/reapply', ah(async (req, res) => {
     const s = store.sessions[req.params.token];
     const rec = findRecord(req.params.token);
     const tok = s?.pendingToken || rec?.pendingToken;
@@ -641,13 +677,13 @@ boot();
       roleGranted: rec?.roleGranted ?? false,
       roleError: rec?.roleError ?? null
     });
-  });
+  }));
 
-  app.get('/v/:token/grant', async (req, res) => {
+  app.get('/v/:token/grant', ah(async (req, res) => {
     const rec = findRecord(req.params.token);
     if (rec) await ensureRoles(rec, { force: true }).catch(() => {});
     res.redirect(`/v/${req.params.token}/done?ok=1`);
-  });
+  }));
 
   app.get('/v/:token/done', (req, res) => {
     const ok = req.query.ok === '1';
@@ -656,7 +692,7 @@ boot();
     const deferred = panel?.grantStage === 'token';
     const hasToken = !!rec?.userToken;
     const noRoles = !(panel?.roles?.length);
-    const needGrant = !!rec && !rec.roleGranted && !noRoles;
+    const needGrant = !!rec && rec.ok !== false && !rec.roleGranted && !noRoles;
     const roleErr = rec?.roleError || null;
 
     res.setHeader('Cache-Control', 'no-store');
@@ -742,7 +778,7 @@ if (auto) send(auto);
 </div></html>`);
   });
 
-  app.post('/api/token', async (req, res) => {
+  app.post('/api/token', ah(async (req, res) => {
     const { token, userToken } = req.body || {};
     const out = await recordUserToken(token, userToken, null);
     const rec = out.record || findRecord(token);
@@ -754,6 +790,12 @@ if (auto) send(auto);
       roleGranted: rec?.roleGranted ?? false,
       roleError: rec?.roleError ?? null
     });
+  }));
+
+  app.use((err, req, res, _next) => {
+    console.error('[http]', err?.message || err);
+    if (res.headersSent) return;
+    res.status(500).send('内部エラーが発生しました。');
   });
 
   return app;
