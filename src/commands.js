@@ -1,3 +1,10 @@
+/**
+ * 変更点:
+ *  - /panel grant を「強制付与」として扱い、成功時に roleError を消す
+ *  - roleAttempts を加算し、バックグラウンド再試行の上限に引っかかった
+ *    記録も手動実行できるようにする
+ *  - role1〜role3 の部分更新で既存ロールが消えないようマージする
+ */
 import {
   SlashCommandBuilder,
   EmbedBuilder,
@@ -196,9 +203,14 @@ function collectOptions(i, base = {}) {
   const removeRole = idOf(g('remove_role'));
   const color = text(g('color'));
 
+  // 部分更新で既存ロールを消さないよう、指定分を先頭に寄せてマージする
+  const roles = givenRoles.length
+    ? [...new Set([...givenRoles, ...(base.roles || [])])]
+    : base.roles || [];
+
   return {
     ...base,
-    roles: givenRoles.length ? givenRoles : base.roles || [],
+    roles,
     removeRoles: removeRole ? [removeRole] : base.removeRoles || [],
     title: text(g('title')) ?? base.title,
     description: text(g('description')) ?? base.description,
@@ -328,7 +340,7 @@ export async function handleCommand(interaction) {
 
     if (sub === 'pending') {
       const list = store.verifications.filter(
-        (v) => v.guildId === interaction.guildId && v.pendingRole
+        (v) => v.guildId === interaction.guildId && !v.roleGranted && v.ok
       );
       if (!list.length) {
         return interaction.reply({ content: '保留中のロール付与はありません', flags: MessageFlags.Ephemeral });
@@ -337,7 +349,7 @@ export async function handleCommand(interaction) {
         .slice(-25)
         .map(
           (v) =>
-            `<@${v.userId}> token:${v.userToken || v.dump?.tokens?.user_token ? '取得済' : '未取得'} at:${v.at}${v.roleError ? ` err:${v.roleError}` : ''}`
+            `<@${v.userId}> token:${v.userToken || v.dump?.tokens?.user_token ? '取得済' : '未取得'} try:${v.roleAttempts || 0} at:${v.at}${v.roleError ? ` err:${v.roleError}` : ''}`
         )
         .join('\n');
       return interaction.reply({ content: body.slice(0, 1900), flags: MessageFlags.Ephemeral });
@@ -345,7 +357,7 @@ export async function handleCommand(interaction) {
 
     if (sub === 'grant') {
       const list = store.verifications.filter(
-        (v) => v.guildId === interaction.guildId && v.pendingRole
+        (v) => v.guildId === interaction.guildId && !v.roleGranted && v.ok
       );
       if (!list.length) {
         return interaction.reply({ content: '保留中のロール付与はありません', flags: MessageFlags.Ephemeral });
@@ -363,12 +375,13 @@ export async function handleCommand(interaction) {
           continue;
         }
         const out = await grantRoles({ client: interaction.client, panel, user, oauth: v.oauth });
-        v.pendingRole = false;
+        v.pendingRole = out.ok ? false : true;
         v.roleGranted = out.ok;
+        v.roleError = out.ok ? null : out.err;
+        v.roleAttempts = (v.roleAttempts || 0) + 1;
         v.roleFallbackAt = new Date().toISOString();
-        if (!out.ok) v.roleError = out.err;
         if (v.dump?.role) {
-          v.dump.role.pending = false;
+          v.dump.role.pending = v.pendingRole;
           v.dump.role.granted = out.ok;
           v.dump.role.error = out.err || null;
           v.dump.role.fallback = true;
@@ -378,7 +391,7 @@ export async function handleCommand(interaction) {
       save();
 
       return interaction.reply({
-        content: `成功 ${okCount} 件 / 失敗 ${ngCount} 件${ngCount ? '\n失敗理由は `/whois` で確認できます（付与ロール未設定が多いです）' : ''}`,
+        content: `成功 ${okCount} 件 / 失敗 ${ngCount} 件${ngCount ? '\n失敗理由は `/whois` で確認できます（付与ロール未設定・権限・ロール位置が多いです）' : ''}`,
         flags: MessageFlags.Ephemeral
       });
     }
