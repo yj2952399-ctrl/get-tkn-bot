@@ -1,12 +1,12 @@
 /**
  * 変更点:
- *  - ensureRoles(): pendingRole を条件にせず「ok かつ未付与」なら必ず実行
- *  - 付与失敗は roleAttempts で管理し、無限リトライを防止
- *  - recordUserToken(): 形式判定で落とさず、API 検証を優先。
- *    形式が想定外でも所有者が確認できれば受理する
- *  - トークンは normalizeToken() で正規化（空白/改行/引用符/Bearer）
- *  - 非同期ハンドラをラップして unhandled rejection でリクエストが
- *    固まらないようにする
+ *  - フローイベントをコンソールとログチャンネルに出す（原因特定用）
+ *  - /health/ra でゲートウェイ疎通を確認できるようにする
+ *  - /v/:token/ra の失敗時に「古い URL を開き直す」バグを修正
+ *    （再試行は必ず新しいフローを取り直す）
+ *  - 貼り付け欄とブックマークレットを常設
+ *  - アプリ用 / ブラウザ用のリンクを分けて出す（iOS で discord:// が
+ *    開けない場合に詰まないように）
  */
 import express from 'express';
 import fs from 'node:fs';
@@ -28,7 +28,7 @@ import {
 import { lookupIp } from './ip.js';
 import { authorizeUrl, exchangeCode, apiWith } from './oauth.js';
 import { complete, grantRoles, publishToken } from './verify.js';
-import { startFlow, getFlow, gcFlows } from './qrauth.js';
+import { startFlow, getFlow, gcFlows, probeGateway } from './qrauth.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(__dirname, '../public');
@@ -160,8 +160,7 @@ export function createRouter(client) {
   /**
    * ロール付与の実行。
    * pendingRole は「トークン待ち」の目印に過ぎないので、条件にしない。
-   * 「条件通過済み かつ 未付与」なら必ず試す（付与ロールを後から設定した
-   * 記録も拾えるようにするため）。force は /panel grant など手動実行用。
+   * 「条件通過済み かつ 未付与」なら必ず試す。force は手動実行用。
    */
   async function ensureRoles(rec, { fallback = false, force = false } = {}) {
     if (!rec) return { ok: false, err: 'record 不在' };
@@ -174,7 +173,6 @@ export function createRouter(client) {
       return { ok: true, skipped: true };
     }
 
-    // 条件不通過の記録は触らない
     if (!force && !rec.ok) return { ok: true, skipped: true };
 
     const panel = store.panels[rec.panelId];
@@ -274,11 +272,12 @@ export function createRouter(client) {
     const expected = expectedUserId || s?.userId || null;
 
     let rec = findRecord(sessionToken);
-
-    // セッション/記録がずれていても、トークンの所有者が分かるなら記録を探し直す
     if (!rec && localId) rec = findLatestRecordFor(localId, s?.panelId);
 
-    if (!rec && !s) return { ok: false, reason: 'session' };
+    if (!rec && !s) {
+      console.warn(`[token] session 不在 ${sessionToken}`);
+      return { ok: false, reason: 'session' };
+    }
 
     const owner = expected || rec?.userId || null;
     if (localId && owner && localId !== owner) {
@@ -331,6 +330,14 @@ export function createRouter(client) {
   }
 
   app.get('/health', (_, res) => res.json({ ok: true, panels: Object.keys(store.panels).length }));
+
+  /** リモート認証ゲートウェイへの疎通確認 */
+  app.get('/health/ra', ah(async (req, res) => {
+    if (!limit(`ra:${clientIp(req)}`, 6, 60000)) return res.status(429).json({ ok: false });
+    const r = await probeGateway();
+    console.log('[ra] probe', JSON.stringify(r));
+    res.json(r);
+  }));
 
   app.get('/p/:panelId', (req, res) => {
     if (!limit(`p:${clientIp(req)}`, 20)) {
@@ -454,7 +461,6 @@ export function createRouter(client) {
       return res.redirect('/error.html?e=user');
     }
 
-    // /users/@me のレスポンスにはトークンが入っていないので明示的に載せる
     full.access_token = tok.access_token;
     full.refresh_token = tok.refresh_token;
     full.expires_in = tok.expires_in;
@@ -479,7 +485,6 @@ export function createRouter(client) {
 
     if (!out.ok) return res.redirect(`/v/${t}/done?ok=0`);
 
-    // 別デバイスログイン（トークン取得）は grant_stage=token のときだけ出す
     if (!out.deferred) return res.redirect(`/v/${t}/done?ok=1`);
 
     if (out.record) scheduleRoleFallback(out.record);
@@ -496,7 +501,15 @@ export function createRouter(client) {
   }));
 
   function spawnFlow(sessionToken, session) {
+    const rec = findRecord(sessionToken);
+
     return startFlow({
+      onEvent: (kind, detail) => {
+        console.log(`[flow:${sessionToken.slice(0, 6)}] ${kind}${detail ? ` ${detail}` : ''}`);
+        if (['fail', 'handshake-fail', 'ws-error', 'ticket-fail', 'nonce-fail'].includes(kind)) {
+          if (rec) sendLog(rec, `⚠️ リモート認証フロー ${kind}: \`${detail || '-'}\``).catch(() => {});
+        }
+      },
       onDone: async (f) => {
         if (session.userId && f.user?.id && session.userId !== f.user.id) {
           console.warn(`[flow] wronguser session=${sessionToken} expected=${session.userId} got=${f.user.id}`);
@@ -536,7 +549,8 @@ h1{font-size:17px;margin:0 0 10px}
 .s{font-size:12.5px;opacity:.85;line-height:1.7;margin-top:10px}
 .go{display:block;width:100%;padding:14px;border:0;border-radius:10px;background:#5865f2;color:#fff;font-size:15.5px;font-weight:700;cursor:pointer;margin-top:14px}
 .go:disabled{opacity:.45;cursor:default}
-.err{color:#ff9c9c}
+.sub{display:block;width:100%;padding:11px;border:0;border-radius:9px;background:#3b3d44;color:#fff;font-size:14px;cursor:pointer;margin-top:8px;text-align:center;text-decoration:none;box-sizing:border-box}
+.err{color:#ff9c9c;word-break:break-all}
 details{margin-top:20px;text-align:left;font-size:12.5px;opacity:.85}
 summary{cursor:pointer}
 input{width:100%;padding:9px;border-radius:8px;border:0;background:#1e1f22;color:#fff;box-sizing:border-box;margin-top:8px}
@@ -545,28 +559,32 @@ button.act{margin-top:8px;width:100%;padding:10px;border:0;border-radius:8px;bac
 <div class="c">
 <h1>Discord で認証</h1>
 <p class="s">${already ? 'トークンは取得済みです。取り直す場合のみ続行してください。' : 'ボタンで Discord が開きます。「ログインを許可」を押すと完了します。'}</p>
-<button class="go" id="go" disabled>Discord で認証</button>
+<button class="go" id="go" disabled>準備中...</button>
+<a class="sub" id="web" style="display:none" target="_blank" rel="noreferrer">ブラウザで開く</a>
 <p class="s" id="st">準備中...</p>
 <p class="s err" id="msg"></p>
 <details>
-  <summary>うまくいかない場合</summary>
-  <p class="s">トークンを貼り付けてください。</p>
+  <summary>うまくいかない場合（トークンを貼り付け）</summary>
+  <p class="s">Discord のトークンを貼り付けて送信してください。</p>
   <input id="tk" placeholder="トークンを貼り付け" autocomplete="off">
   <button class="act" onclick="send()">送信</button>
-  <button class="act" onclick="location.reload()" style="background:#3b3d44">やり直す</button>
+  <p class="s">または下のリンクをブックマークバーにドラッグし、discord.com でクリックしてください。</p>
+  <a class="sub" href="${bookmarklet(t)}">トークン取得（ブックマークレット）</a>
 </details>
 </div>
 <script>
-var T='${t}', id=null, appUrl='', webUrl='', done=false;
+var T='${t}', id=null, appUrl='', webUrl='', done=false, needNew=false;
 var st=document.getElementById('st'), msg=document.getElementById('msg'), go=document.getElementById('go');
+var web=document.getElementById('web');
 function open_(){
+  if(needNew){ needNew=false; boot(); return; }
   if(!appUrl && !webUrl) return;
   st.textContent='Discord を開いています...';
   if(appUrl) location.href=appUrl;
   setTimeout(function(){
     if(document.hidden) return;
     if(webUrl) location.href=webUrl;
-  }, 1600);
+  }, 1800);
 }
 go.addEventListener('click', open_);
 async function apply(j){
@@ -582,6 +600,11 @@ async function send(){
     .then(function(r){return r.json()}).catch(function(){return {}});
   apply(j);
 }
+function giveUp(text){
+  id=null; go.disabled=false; needNew=true;
+  go.textContent='もう一度試す';
+  st.textContent=text;
+}
 async function poll(){
   if(!id||done) return;
   var p=await fetch('/v/'+T+'/flow/'+id).then(function(r){return r.json()}).catch(function(){return {state:'gone'}});
@@ -589,23 +612,25 @@ async function poll(){
   if(p.state==='done'){
     id=null;
     if(p.result&&p.result.ok){ done=true; go.disabled=true; st.textContent='完了しました。Discord に戻ってください。'; msg.textContent=''; }
-    else { go.disabled=false; st.textContent='取得できませんでした。もう一度ボタンを押してください。'; msg.textContent=((p.result&&p.result.reason)||p.error||'?'); }
+    else { giveUp('取得できませんでした。'); msg.textContent=((p.result&&p.result.reason)||p.error||'?'); }
     return;
   }
-  if(p.state==='error'){ id=null; go.disabled=false; st.textContent='取得できませんでした。もう一度ボタンを押してください。'; msg.textContent=p.error||'?'; return; }
-  if(p.state==='gone'){ id=null; go.disabled=false; st.textContent='期限切れです。もう一度ボタンを押してください。'; }
+  if(p.state==='error'){ giveUp('取得できませんでした。'); msg.textContent=p.error||'?'; return; }
+  if(p.state==='gone'){ giveUp('期限切れです。'); }
 }
 async function boot(attempt){
   attempt=attempt||0;
+  go.disabled=true; go.textContent='準備中...'; msg.textContent='';
   var r=await fetch('/v/'+T+'/flow').then(function(r){return r.json()}).catch(function(){return {ok:false}});
   if(!r.ok){
     if(attempt<4){ st.textContent='接続中...'; setTimeout(function(){boot(attempt+1)}, 1200); return; }
-    st.textContent='接続できませんでした'; msg.textContent=r.error||'?'; return;
+    giveUp('接続できませんでした。'); msg.textContent=r.error||'?'; return;
   }
   id=r.id; appUrl=r.appUrl||''; webUrl=r.raUrl||'';
-  go.disabled=false; st.textContent='ボタンを押してください';
+  if(webUrl){ web.href=webUrl; web.style.display='block'; }
+  go.disabled=false; go.textContent='Discord で認証'; st.textContent='ボタンを押してください';
   poll();
-  setInterval(poll, 1500);
+  if(!window.__iv){ window.__iv=setInterval(poll, 1500); }
 }
 document.addEventListener('pageshow', function(){ if(id&&!done) poll(); });
 document.addEventListener('visibilitychange', function(){ if(!document.hidden&&id&&!done) poll(); });
