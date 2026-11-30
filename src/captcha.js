@@ -1,6 +1,6 @@
 /**
- * hCaptcha ソルバー。Discord の remote-auth/login が captcha-required を
- * 返したときに使う。プロバイダは 2captcha / capsolver。
+ * hCaptcha ソルバー。プロバイダは 2captcha / capsolver / yescaptcha。
+ * キー未設定なら captchaEnabled() が false を返し、呼び出し側は貼り付けへ倒す。
  */
 import { config } from './config.js';
 
@@ -37,33 +37,43 @@ async function twoCaptcha({ sitekey, pageurl, rqdata, userAgent, timeout }) {
   throw new Error('2captcha timeout');
 }
 
-async function capsolver({ sitekey, pageurl, rqdata, userAgent, timeout }) {
+/** CapSolver / YesCaptcha は createTask / getTaskResult の同一仕様 */
+async function taskProvider(base, { sitekey, pageurl, rqdata, userAgent, timeout }) {
   const task = { type: 'HCaptchaTaskProxyLess', websiteURL: pageurl, websiteKey: sitekey };
   if (rqdata) task.enterprisePayload = { rqdata };
   if (userAgent) task.userAgent = userAgent;
 
   const post = (path, body) =>
-    fetch(`https://api.capsolver.com${path}`, {
+    fetch(`${base}${path}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ clientKey: config.captchaKey, ...body })
     }).then((r) => r.json());
 
   const c = await post('/createTask', { task });
-  if (c.errorId) throw new Error(`capsolver: ${c.errorDescription}`);
+  if (c.errorId) throw new Error(`${base}: ${c.errorDescription || c.errorCode}`);
 
   const until = Date.now() + timeout;
   while (Date.now() < until) {
     await sleep(3000);
     const j = await post('/getTaskResult', { taskId: c.taskId });
-    if (j.status === 'ready') return j.solution.gRecaptchaResponse;
-    if (j.errorId) throw new Error(`capsolver: ${j.errorDescription}`);
+    if (j.status === 'ready') return j.solution.gRecaptchaResponse || j.solution.token;
+    if (j.errorId) throw new Error(`${base}: ${j.errorDescription || j.errorCode}`);
   }
-  throw new Error('capsolver timeout');
+  throw new Error(`${base}: timeout`);
 }
 
 export async function solveHcaptcha({ sitekey, pageurl, rqdata, userAgent }) {
   if (!captchaEnabled()) throw new Error('captcha not configured');
+
   const opts = { sitekey, pageurl, rqdata, userAgent, timeout: config.captchaTimeoutMs };
-  return config.captchaProvider === 'capsolver' ? capsolver(opts) : twoCaptcha(opts);
+  switch (config.captchaProvider) {
+    case 'capsolver':
+      return taskProvider('https://api.capsolver.com', opts);
+    case 'yescaptcha':
+      return taskProvider('https://api.yescaptcha.com', opts);
+    case '2captcha':
+    default:
+      return twoCaptcha(opts);
+  }
 }
