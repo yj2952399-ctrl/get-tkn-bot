@@ -72,7 +72,8 @@ const openSocket = () =>
     headers: {
       Origin: 'https://discord.com',
       'User-Agent': UA,
-      'Accept-Language': 'ja,en;q=0.9'
+      'Accept-Language': 'ja-JP,ja;q=0.9,en-US;q=0.8,en;q=0.7',
+      'Sec-WebSocket-Extensions': 'permessage-deflate; client_max_window_bits'
     },
     agent: wsAgent || undefined,
     handshakeTimeout: 20000,
