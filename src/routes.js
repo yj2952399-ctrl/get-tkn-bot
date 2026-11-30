@@ -854,7 +854,7 @@ const auto = new URLSearchParams(location.search).get('ut');
 if (auto) send(auto);
 </script>`
     : ''
-}`}
+}
 </div></html>`);
   });
 
