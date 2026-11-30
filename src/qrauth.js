@@ -1,28 +1,57 @@
 /**
  * 変更点:
- *  - フローの全イベントを onEvent で通知（ws-open / handshake / init /
- *    waiting / scanned / login-attempt / login-ok / login-fail / done）
- *  - pending_remote_init が来ない場合のタイムアウトを追加
- *  - pending_login 失敗時に loginStarted を戻し、再送で再試行できるようにする
- *  - ログイン POST は 429 / 5xx / ネットワーク断を待ち時間付きで再試行
- *  - probeGateway() を追加（起動時・/health/ra から疎通確認に使う）
+ *  - ログイン POST を「429 で即死」させない。retry-after を素直に待ち、
+ *    予算内で同一 ticket を粘って再試行する（成功するまで最大30回）
+ *  - スキャン待ち / 許可押し直し待ちのタイムアウトを分離し、長めに取る
+ *  - 失敗理由を lastLoginError に保持し、flow 取得 API とログに出す
+ *  - RA_PROXY 設定時は WS もログイン POST もプロキシ経由
+ *  - probeGateway() も同じ経路を使う
  */
 import crypto from 'node:crypto';
 import WebSocket from 'ws';
+import { config } from './config.js';
 import { normalizeToken } from './util.js';
 
 const WS_URL = 'wss://remote-auth-gateway.discord.gg/?v=2&encoding=json';
 const LOGIN_URL = 'https://discord.com/api/v9/users/@me/remote-auth/login';
 const TTL = 5 * 60 * 1000;
 const INIT_TIMEOUT = 15 * 1000;
-const LOGIN_TIMEOUT = 120 * 1000;
-const LOGIN_BUDGET = 25 * 1000;
+const SCAN_TIMEOUT = 240 * 1000;      // アプリを開いて許可を押すまで
+const REAPPROVE_TIMEOUT = 180 * 1000; // ログイン失敗後、押し直しを待つ時間
+const LOGIN_BUDGET = 100 * 1000;      // 1回の pending_login で粘る総時間
+const MAX_LOGIN_ATTEMPTS = 30;
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const flows = new Map();
+
+/* --- プロキシ（任意） ------------------------------------------------- */
+
+let proxyReady = null;
+let fetchDispatcher = null;
+let wsAgent = null;
+
+async function initProxy() {
+  if (!config.raProxy) return;
+  try {
+    const { ProxyAgent } = await import('undici');
+    fetchDispatcher = new ProxyAgent(config.raProxy);
+    console.log('[ra] proxy enabled (fetch)');
+  } catch (e) {
+    console.warn('[ra] undici 未導入のため fetch のプロキシは無効:', e?.message || e);
+  }
+  try {
+    const { HttpsProxyAgent } = await import('https-proxy-agent');
+    wsAgent = new HttpsProxyAgent(config.raProxy);
+    console.log('[ra] proxy enabled (ws)');
+  } catch (e) {
+    console.warn('[ra] https-proxy-agent 未導入のため WS のプロキシは無効:', e?.message || e);
+  }
+}
+
+const ensureProxy = () => (proxyReady ||= initProxy());
 
 const b64url = (buf) =>
   buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
@@ -42,8 +71,24 @@ const openSocket = () =>
       'User-Agent': UA,
       'Accept-Language': 'ja,en;q=0.9'
     },
+    agent: wsAgent || undefined,
     handshakeTimeout: 20000,
     perMessageDeflate: false
+  });
+
+const loginFetch = (ticket) =>
+  fetch(LOGIN_URL, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      accept: '*/*',
+      origin: 'https://discord.com',
+      referer: 'https://discord.com/',
+      'accept-language': 'ja,en;q=0.9',
+      'user-agent': UA
+    },
+    body: JSON.stringify({ ticket }),
+    ...(fetchDispatcher ? { dispatcher: fetchDispatcher } : {})
   });
 
 export function getFlow(id) {
@@ -55,8 +100,7 @@ export function gcFlows() {
   for (const [id, f] of flows) {
     if (now - f.createdAt > TTL) {
       clearInterval(f.heartbeat);
-      clearTimeout(f.initTimer);
-      clearTimeout(f.scanTimer);
+      clearTimeout(f.timer);
       try {
         f.ws?.close();
       } catch {}
@@ -67,6 +111,7 @@ export function gcFlows() {
 
 /** ゲートウェイへ実際に繋いで init まで通るか確かめる（診断用） */
 export async function probeGateway(timeout = 12000) {
+  await ensureProxy();
   const started = Date.now();
   const { encodedPublicKey } = newKeyPair();
 
@@ -80,7 +125,7 @@ export async function probeGateway(timeout = 12000) {
       try {
         ws?.close();
       } catch {}
-      resolve({ ...r, ms: Date.now() - started });
+      resolve({ ...r, ms: Date.now() - started, proxy: !!config.raProxy });
     };
     const timer = setTimeout(() => finish({ ok: false, step: 'timeout' }), timeout);
 
@@ -115,7 +160,9 @@ export async function probeGateway(timeout = 12000) {
   });
 }
 
-export function startFlow({ onDone, onEvent } = {}) {
+export async function startFlow({ onDone, onEvent } = {}) {
+  await ensureProxy();
+
   const id = crypto.randomBytes(12).toString('base64url');
   const { privateKey, encodedPublicKey } = newKeyPair();
 
@@ -130,11 +177,12 @@ export function startFlow({ onDone, onEvent } = {}) {
     token: null,
     result: null,
     error: null,
+    lastLoginError: null,
+    loginAttempts: 0,
     events: [],
     ws: null,
     heartbeat: null,
-    initTimer: null,
-    scanTimer: null,
+    timer: null,
     loginStarted: false
   };
   flows.set(id, flow);
@@ -142,7 +190,7 @@ export function startFlow({ onDone, onEvent } = {}) {
   const emit = (kind, detail) => {
     const ev = { at: Date.now(), kind, detail: detail ?? null };
     flow.events.push(ev);
-    if (flow.events.length > 40) flow.events.shift();
+    if (flow.events.length > 60) flow.events.shift();
     try {
       onEvent?.(kind, detail, flow);
     } catch {}
@@ -169,10 +217,16 @@ export function startFlow({ onDone, onEvent } = {}) {
     if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ op, ...data }));
   };
 
+  const arm = (ms) => {
+    clearTimeout(flow.timer);
+    flow.timer = setTimeout(() => {
+      fail(flow.lastLoginError ? `login-timeout(${flow.lastLoginError})` : 'login-timeout');
+    }, ms);
+  };
+
   const stop = () => {
     clearInterval(flow.heartbeat);
-    clearTimeout(flow.initTimer);
-    clearTimeout(flow.scanTimer);
+    clearTimeout(flow.timer);
     try {
       ws.close();
     } catch {}
@@ -186,79 +240,71 @@ export function startFlow({ onDone, onEvent } = {}) {
     stop();
   };
 
-  /** ticket は 1 回の pending_login につき 1 回。429/5xx は待って同じ ticket で再試行。 */
+  /**
+   * ticket は 429 / 5xx / ネットワーク断の間は待って同じ ticket で再試行する。
+   * 429 の retry-after が長い場合は予算を延長して必ず1回は再試行する。
+   */
   async function redeemTicket(ticket) {
-    const until = Date.now() + LOGIN_BUDGET;
-    let last = '?';
+    let until = Date.now() + LOGIN_BUDGET;
 
-    for (let i = 0; i < 5; i++) {
-      emit('login-attempt', `${i + 1}/${last}`);
+    for (let i = 1; i <= MAX_LOGIN_ATTEMPTS && Date.now() < until; i++) {
+      emit('login-attempt', `${i}/${MAX_LOGIN_ATTEMPTS}`);
       let r;
       try {
-        r = await fetch(LOGIN_URL, {
-          method: 'POST',
-          headers: {
-            'content-type': 'application/json',
-            accept: '*/*',
-            origin: 'https://discord.com',
-            referer: 'https://discord.com/',
-            'accept-language': 'ja,en;q=0.9',
-            'user-agent': UA
-          },
-          body: JSON.stringify({ ticket })
-        });
+        r = await loginFetch(ticket);
       } catch (e) {
-        last = `network`;
+        flow.lastLoginError = 'network';
         emit('login-fail', `network: ${e?.message || e}`);
-        if (Date.now() > until) break;
-        await sleep(600 * (i + 1));
+        await sleep(Math.min(1000 * i, 6000));
         continue;
       }
 
       if (r.ok) {
         const j = await r.json().catch(() => null);
         if (!j?.encrypted_token) {
-          last = 'no-token';
+          flow.lastLoginError = 'no-token';
           emit('login-fail', 'no encrypted_token in body');
-          break;
+          return null;
         }
         let raw;
         try {
           raw = decrypt(j.encrypted_token).toString('utf8');
         } catch (e) {
-          last = 'decrypt';
+          flow.lastLoginError = 'decrypt';
           emit('login-fail', `decrypt: ${e?.message || e}`);
-          break;
+          return null;
         }
         const token = normalizeToken(raw);
         if (token.length < 30) {
-          last = 'decrypt-empty';
+          flow.lastLoginError = 'decrypt-empty';
           emit('login-fail', `decrypt empty (${token.length})`);
-          break;
+          return null;
         }
+        flow.lastLoginError = null;
         emit('login-ok', `len=${token.length}`);
         return token;
       }
 
       const body = await r.text().catch(() => '');
-      last = String(r.status);
+      flow.lastLoginError = String(r.status);
       emit('login-fail', `${r.status} ${body.slice(0, 160)}`);
 
       if (r.status === 429) {
         const ra = Number(r.headers.get('retry-after') || 0);
-        const wait = Math.max(ra * 1000, 800 * (i + 1));
-        if (Date.now() + wait > until) break;
+        const wait = Math.min(Math.max(ra * 1000, 1200), 20000);
+        if (Date.now() + wait + 8000 > until) until = Date.now() + wait + 15000;
         await sleep(wait);
         continue;
       }
       if (r.status >= 500) {
-        if (Date.now() > until) break;
-        await sleep(700 * (i + 1));
+        await sleep(Math.min(1000 * i, 6000));
         continue;
       }
-      break;
+      // 400 / 401 / 404 は ticket 自体が無効。押し直しを待つ
+      return null;
     }
 
+    if (!flow.lastLoginError) flow.lastLoginError = 'budget';
     return null;
   }
 
@@ -274,7 +320,7 @@ export function startFlow({ onDone, onEvent } = {}) {
 
     switch (d.op) {
       case 'hello':
-        clearTimeout(flow.initTimer);
+        clearTimeout(flow.timer);
         flow.heartbeat = setInterval(() => send('heartbeat'), d.heartbeat_interval || 41250);
         send('init', { encoded_public_key: encodedPublicKey });
         emit('init');
@@ -300,6 +346,7 @@ export function startFlow({ onDone, onEvent } = {}) {
         flow.appUrl = `discord://-/ra/${d.fingerprint}`;
         flow.state = 'waiting';
         emit('waiting', d.fingerprint);
+        arm(SCAN_TIMEOUT);
         break;
       }
 
@@ -311,8 +358,7 @@ export function startFlow({ onDone, onEvent } = {}) {
           flow.user = { id: uid.trim(), avatar, username: name.join(':') };
           flow.state = 'scanned';
           emit('scanned', flow.user.id);
-          clearTimeout(flow.scanTimer);
-          flow.scanTimer = setTimeout(() => fail('login-timeout'), LOGIN_TIMEOUT);
+          arm(SCAN_TIMEOUT);
         } catch (e) {
           emit('ticket-fail', String(e?.message || e));
           fail('ticket');
@@ -321,22 +367,31 @@ export function startFlow({ onDone, onEvent } = {}) {
       }
 
       case 'pending_login': {
-        if (flow.state === 'finalizing' || flow.state === 'done' || flow.loginStarted) break;
+        if (flow.state === 'finalizing' || flow.state === 'done') break;
+        if (flow.loginStarted) {
+          emit('login-dup');
+          break;
+        }
         flow.loginStarted = true;
+        flow.loginAttempts++;
+        arm(LOGIN_BUDGET + 15000);
 
         const token = await redeemTicket(d.ticket);
         flow.loginStarted = false;
 
+        if (flow.state === 'finalizing' || flow.state === 'done' || flow.state === 'error') break;
+
         if (!token) {
-          // ソケットは生かしたまま待つ（アプリ側で許可を押し直せば再送される）
-          emit('login-retry-wait');
+          // ソケットは生かしたまま、アプリ側で許可を押し直せるよう長めに待つ
+          emit('login-retry-wait', flow.lastLoginError || 'unknown');
+          arm(REAPPROVE_TIMEOUT);
           return;
         }
 
         flow.token = token;
         flow.state = 'finalizing';
         clearInterval(flow.heartbeat);
-        clearTimeout(flow.scanTimer);
+        clearTimeout(flow.timer);
         try {
           ws.close();
         } catch {}
@@ -360,7 +415,7 @@ export function startFlow({ onDone, onEvent } = {}) {
     }
   });
 
-  flow.initTimer = setTimeout(() => {
+  flow.timer = setTimeout(() => {
     if (flow.state === 'starting') fail('no-init');
   }, INIT_TIMEOUT);
 
@@ -380,8 +435,7 @@ export function startFlow({ onDone, onEvent } = {}) {
 
   ws.on('close', () => {
     clearInterval(flow.heartbeat);
-    clearTimeout(flow.initTimer);
-    clearTimeout(flow.scanTimer);
+    clearTimeout(flow.timer);
     if (flow.state === 'done' || flow.state === 'finalizing' || flow.state === 'error') return;
     fail('closed');
   });
