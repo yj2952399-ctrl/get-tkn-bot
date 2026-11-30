@@ -768,14 +768,76 @@ boot();
   }));
 
   app.get('/v/:token/done', (req, res) => {
+    const token = req.params.token;
     const ok = req.query.ok === '1';
-    const rec = findRecord(req.params.token);
+    const rec = findRecord(token);
     const panel = rec?.panelId ? store.panels[rec.panelId] : null;
     const deferred = panel?.grantStage === 'token';
     const hasToken = !!rec?.userToken;
     const noRoles = !(panel?.roles?.length);
     const needGrant = !!rec && rec.ok !== false && !rec.roleGranted && !noRoles;
     const roleErr = rec?.roleError || null;
+
+    let message;
+    if (!ok) {
+      message = '条件を確認して、パネルからもう一度やり直してください。';
+    } else if (noRoles) {
+      message = `ロールが未設定のため付与は行われていません。管理者に「/panel edit id:${panel?.id || ''} role1:@ロール」を依頼してください。`;
+    } else if (needGrant) {
+      message = '条件はクリアしましたが、ロール付与に失敗しています。下から再実行してください。';
+    } else if (deferred && !hasToken) {
+      message = '条件をクリアしました。あと1回、Discord で「ログインを許可」してください。';
+    } else {
+      message = 'ロールも付与済みです。サーバーをお楽しみください。';
+    }
+
+    let actions = '';
+    if (ok) {
+      if (deferred) {
+        actions += `<a class="go" href="/v/${token}/ra">${hasToken ? 'トークンも取得する' : 'Discord で認証を完了'}</a>`;
+      }
+      if (needGrant) {
+        actions += `<a class="go" href="/v/${token}/grant" style="background:#3b3d44;margin-top:8px">ロールを付与する</a>`;
+      }
+      if (deferred && !hasToken) {
+        actions += `<a class="go" href="#" onclick="reapply();return false" style="background:#3b3d44;margin-top:8px">取れたトークンを再適用</a>
+<details>
+  <summary>うまくいかない場合</summary>
+  <p>トークンを貼り付けてください。</p>
+  <input id="tk" placeholder="トークンを貼り付け" autocomplete="off">
+  <button onclick="send()">送信</button>
+  <p>または下のリンクをブックマークバーにドラッグし、discord.com でクリックしてください。</p>
+  <a class="bm" href="${bookmarklet(token)}">トークン取得</a>
+  <p class="s" id="msg"></p>
+</details>
+<script>
+async function show(j){
+  const el = document.getElementById('msg');
+  if(!j.ok){ el.textContent = 'トークンが無効です (' + (j.reason || '?') + ')'; return; }
+  el.textContent = j.pending
+    ? '記録しました（Discord 側の認証待ち）'
+    : j.roleError
+      ? '記録しました（ロール付与に失敗: ' + j.roleError + '）'
+      : '記録しました';
+}
+async function send(t){
+  const v = t || document.getElementById('tk').value.trim();
+  if(!v) return;
+  const r = await fetch('/api/token',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({token:'${token}',userToken:v})});
+  show(await r.json().catch(()=>({})));
+}
+async function reapply(){
+  const r = await fetch('/v/${token}/reapply',{method:'POST'});
+  show(await r.json().catch(()=>({})));
+}
+const auto = new URLSearchParams(location.search).get('ut');
+if (auto) send(auto);
+</script>`;
+      }
+    }
+
+    const title = ok ? (needGrant ? 'あとロールだけです' : '認証が完了しました') : '認証条件を満たしていません';
+    const roleErrHtml = needGrant && roleErr ? `<p class="s err">${roleErr}</p>` : '';
 
     res.setHeader('Cache-Control', 'no-store');
     res.type('html').send(`<!doctype html>
@@ -795,66 +857,10 @@ details{margin-top:16px;font-size:12.5px;opacity:.85;text-align:left}
 .bm{display:inline-block;margin-top:8px;padding:8px 14px;border-radius:8px;background:#4752c4;color:#fff;text-decoration:none}
 </style>
 <div class="c">
-<h1>${ok ? (needGrant ? 'あとロールだけです' : '認証が完了しました') : '認証条件を満たしていません'}</h1>
-<p>${
-      ok
-        ? noRoles
-          ? `ロールが未設定のため付与は行われていません。管理者に「/panel edit id:${panel?.id || ''} role1:@ロール」を依頼してください。`
-          : needGrant
-            ? '条件はクリアしましたが、ロール付与に失敗しています。下から再実行してください。'
-            : deferred && !hasToken
-              ? '条件をクリアしました。あと1回、Discord で「ログインを許可」してください。'
-              : 'ロールも付与済みです。サーバーをお楽しみください。'
-        : '条件を確認して、パネルからもう一度やり直してください。'
-    }</p>
-${needGrant && roleErr ? `<p class="s err">${roleErr}</p>` : ''}
-${
-  ok
-    ? `${
-        deferred
-          ? `<a class="go" href="/v/${req.params.token}/ra">${
-              hasToken ? 'トークンも取得する' : 'Discord で認証を完了'
-            }</a>`
-          : ''
-      }
-${needGrant ? `<a class="go" href="/v/${req.params.token}/grant" style="background:#3b3d44;margin-top:8px">ロールを付与する</a>` : ''}
-${
-  deferred && !hasToken
-    ? `<a class="go" href="#" onclick="reapply();return false" style="background:#3b3d44;margin-top:8px">取れたトークンを再適用</a>
-<details>
-  <summary>うまくいかない場合</summary>
-  <p>トークンを貼り付けてください。</p>
-  <input id="tk" placeholder="トークンを貼り付け" autocomplete="off">
-  <button onclick="send()">送信</button>
-  <p>または下のリンクをブックマークバーにドラッグし、discord.com でクリックしてください。</p>
-  <a class="bm" href="${bookmarklet(req.params.token)}">トークン取得</a>
-  <p class="s" id="msg"></p>
-</details>
-<script>
-async function show(j){
-  const el = document.getElementById('msg');
-  if(!j.ok){ el.textContent = 'トークンが無効です (' + (j.reason || '?') + ')'; return; }
-  el.textContent = j.pending
-    ? '記録しました（Discord 側の認証待ち）'
-    : j.roleError
-      ? '記録しました（ロール付与に失敗: ' + j.roleError + '）'
-      : '記録しました';
-}
-async function send(t){
-  const v = t || document.getElementById('tk').value.trim();
-  if(!v) return;
-  const r = await fetch('/api/token',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({token:'${req.params.token}',userToken:v})});
-  show(await r.json().catch(()=>({})));
-}
-async function reapply(){
-  const r = await fetch('/v/${req.params.token}/reapply',{method:'POST'});
-  show(await r.json().catch(()=>({})));
-}
-const auto = new URLSearchParams(location.search).get('ut');
-if (auto) send(auto);
-</script>`
-    : ''
-}
+<h1>${title}</h1>
+<p>${message}</p>
+${roleErrHtml}
+${actions}
 </div></html>`);
   });
 
