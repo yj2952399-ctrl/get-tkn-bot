@@ -1,3 +1,7 @@
+/**
+ * 変更点: 起動時にリモート認証ゲートウェイへの疎通確認を行い、
+ * 失敗していればコンソールに警告を出す（原因切り分け用）。
+ */
 import {
   Client,
   GatewayIntentBits,
@@ -11,6 +15,7 @@ import { commands, handleCommand } from './commands.js';
 import { createRouter } from './routes.js';
 import { store, save, gcSessions, trimVerifications } from './store.js';
 import { rand } from './util.js';
+import { probeGateway } from './qrauth.js';
 
 const client = new Client({
   intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers]
@@ -30,6 +35,14 @@ client.once(Events.ClientReady, async () => {
     console.log('[commands] registered');
   } catch (e) {
     console.error('[commands] registration failed', e);
+  }
+
+  const probe = await probeGateway().catch((e) => ({ ok: false, step: 'throw', error: String(e) }));
+  if (probe.ok) {
+    console.log(`[ra] gateway ok (${probe.step}, ${probe.ms}ms)`);
+  } else {
+    console.warn(`[ra] gateway NG step=${probe.step} status=${probe.status ?? '-'} ${probe.error || probe.body || ''}`);
+    console.warn('[ra] トークン取得が全滅する場合は、この行の step を見て原因を切り分けてください');
   }
 });
 
