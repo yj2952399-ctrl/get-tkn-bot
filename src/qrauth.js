@@ -1,25 +1,27 @@
 /**
  * 変更点:
- *  - ログイン POST を「429 で即死」させない。retry-after を素直に待ち、
- *    予算内で同一 ticket を粘って再試行する（成功するまで最大30回）
- *  - スキャン待ち / 許可押し直し待ちのタイムアウトを分離し、長めに取る
- *  - 失敗理由を lastLoginError に保持し、flow 取得 API とログに出す
+ *  - remote-auth/login の 400 captcha-required を検出し、hCaptcha を解いて
+ *    captcha_key / captcha_rqtoken 付きで再送する（最大3回解き直し）
+ *  - 429 は retry-after を待って同一 ticket で粘る
+ *  - ソケットを殺さず許可の押し直しを待つ
+ *  - 失敗理由を lastLoginError に保持
  *  - RA_PROXY 設定時は WS もログイン POST もプロキシ経由
- *  - probeGateway() も同じ経路を使う
  */
 import crypto from 'node:crypto';
 import WebSocket from 'ws';
 import { config } from './config.js';
 import { normalizeToken } from './util.js';
+import { captchaEnabled, solveHcaptcha } from './captcha.js';
 
 const WS_URL = 'wss://remote-auth-gateway.discord.gg/?v=2&encoding=json';
 const LOGIN_URL = 'https://discord.com/api/v9/users/@me/remote-auth/login';
 const TTL = 5 * 60 * 1000;
 const INIT_TIMEOUT = 15 * 1000;
-const SCAN_TIMEOUT = 240 * 1000;      // アプリを開いて許可を押すまで
-const REAPPROVE_TIMEOUT = 180 * 1000; // ログイン失敗後、押し直しを待つ時間
-const LOGIN_BUDGET = 100 * 1000;      // 1回の pending_login で粘る総時間
+const SCAN_TIMEOUT = 240 * 1000;
+const REAPPROVE_TIMEOUT = 180 * 1000;
+const LOGIN_BUDGET = 100 * 1000;
 const MAX_LOGIN_ATTEMPTS = 30;
+const MAX_CAPTCHA_SOLVES = 3;
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
@@ -76,7 +78,7 @@ const openSocket = () =>
     perMessageDeflate: false
   });
 
-const loginFetch = (ticket) =>
+const loginFetch = (ticket, extra) =>
   fetch(LOGIN_URL, {
     method: 'POST',
     headers: {
@@ -87,7 +89,7 @@ const loginFetch = (ticket) =>
       'accept-language': 'ja,en;q=0.9',
       'user-agent': UA
     },
-    body: JSON.stringify({ ticket }),
+    body: JSON.stringify({ ticket, ...(extra || {}) }),
     ...(fetchDispatcher ? { dispatcher: fetchDispatcher } : {})
   });
 
@@ -241,17 +243,19 @@ export async function startFlow({ onDone, onEvent } = {}) {
   };
 
   /**
-   * ticket は 429 / 5xx / ネットワーク断の間は待って同じ ticket で再試行する。
-   * 429 の retry-after が長い場合は予算を延長して必ず1回は再試行する。
+   * ticket を叩く。captcha-required ならソルバーで解いて再送。
+   * 429 / 5xx / ネットワーク断は待って同じ ticket で再試行。
    */
   async function redeemTicket(ticket) {
     let until = Date.now() + LOGIN_BUDGET;
+    let solves = 0;
+    let captcha = null;
 
     for (let i = 1; i <= MAX_LOGIN_ATTEMPTS && Date.now() < until; i++) {
       emit('login-attempt', `${i}/${MAX_LOGIN_ATTEMPTS}`);
       let r;
       try {
-        r = await loginFetch(ticket);
+        r = await loginFetch(ticket, captcha);
       } catch (e) {
         flow.lastLoginError = 'network';
         emit('login-fail', `network: ${e?.message || e}`);
@@ -286,8 +290,55 @@ export async function startFlow({ onDone, onEvent } = {}) {
       }
 
       const body = await r.text().catch(() => '');
+      let j = null;
+      try {
+        j = JSON.parse(body);
+      } catch {}
+
+      /* --- hCaptcha --- */
+      if (r.status === 400 && Array.isArray(j?.captcha_key) && j.captcha_key.includes('captcha-required')) {
+        flow.lastLoginError = 'captcha';
+        emit('login-fail', `400 captcha-required solve=${solves}`);
+
+        if (!captchaEnabled()) {
+          emit('captcha-skip', 'CAPTCHA_PROVIDER / CAPTCHA_API_KEY 未設定');
+          return null;
+        }
+        if (solves >= MAX_CAPTCHA_SOLVES) return null;
+        solves++;
+
+        // 解いている間にタイマーが切れないように延長
+        arm(LOGIN_BUDGET + config.captchaTimeoutMs + 15000);
+        emit('captcha-start', `${config.captchaProvider} #${solves}`);
+
+        let key;
+        try {
+          key = await solveHcaptcha({
+            sitekey: j.captcha_sitekey,
+            pageurl: 'https://discord.com',
+            rqdata: j.captcha_rqdata,
+            userAgent: UA
+          });
+        } catch (e) {
+          flow.lastLoginError = 'captcha-fail';
+          emit('captcha-fail', String(e?.message || e));
+          return null;
+        }
+        if (flow.state === 'error') return null;
+
+        emit('captcha-ok', `len=${key?.length || 0}`);
+        captcha = {
+          captcha_key: key,
+          ...(j.captcha_rqtoken ? { captcha_rqtoken: j.captcha_rqtoken } : {}),
+          ...(j.captcha_session_id ? { captcha_session_id: j.captcha_session_id } : {}),
+          ...(j.captcha_rqdata ? { captcha_rqdata: j.captcha_rqdata } : {})
+        };
+        until = Math.max(until, Date.now() + 60000);
+        continue;
+      }
+
       flow.lastLoginError = String(r.status);
-      emit('login-fail', `${r.status} ${body.slice(0, 160)}`);
+      emit('login-fail', `${r.status} ${body.slice(0, 300)}`);
 
       if (r.status === 429) {
         const ra = Number(r.headers.get('retry-after') || 0);
@@ -300,7 +351,6 @@ export async function startFlow({ onDone, onEvent } = {}) {
         await sleep(Math.min(1000 * i, 6000));
         continue;
       }
-      // 400 / 401 / 404 は ticket 自体が無効。押し直しを待つ
       return null;
     }
 
@@ -330,7 +380,7 @@ export async function startFlow({ onDone, onEvent } = {}) {
         try {
           const nonce = decrypt(d.encrypted_nonce);
           send('nonce_proof', {
-            proof: b64url(crypto.createHash('sha256').update(nonce).digest())
+            proof: b64url(crypto.createHash('sha256').update(nonce).digest('base64url' ? 'base64' : 'base64'))
           });
           emit('nonce-proof');
         } catch (e) {
@@ -382,7 +432,6 @@ export async function startFlow({ onDone, onEvent } = {}) {
         if (flow.state === 'finalizing' || flow.state === 'done' || flow.state === 'error') break;
 
         if (!token) {
-          // ソケットは生かしたまま、アプリ側で許可を押し直せるよう長めに待つ
           emit('login-retry-wait', flow.lastLoginError || 'unknown');
           arm(REAPPROVE_TIMEOUT);
           return;
