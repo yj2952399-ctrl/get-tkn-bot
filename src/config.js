@@ -30,11 +30,17 @@ export const config = {
   turnstileSite: process.env.TURNSTILE_SITE || '',
   turnstileSecret: process.env.TURNSTILE_SECRET || '',
   strictDefault: process.env.STRICT_DEFAULT !== 'false',
-  // リモート認証ゲートウェイ / ログイン POST を residential プロキシ経由にする場合に設定
+
+  // リモート認証ゲートウェイ / ログイン POST をプロキシ経由にする場合
   // 例: http://user:pass@host:port
   raProxy: process.env.RA_PROXY || '',
-  // grantStage='token' でトークンが取れないまま経過したら、この秒数後に付与へフォールバックする
-  // 0 以下でほぼ即時付与。トークン取得を見たいなら 180 推奨
+
+  // hCaptcha ソルバー（captcha-required 対策）
+  // CAPTCHA_PROVIDER = '2captcha' | 'capsolver' / CAPTCHA_API_KEY = 各サービスのキー
+  captchaProvider: (process.env.CAPTCHA_PROVIDER || '').toLowerCase(),
+  captchaKey: process.env.CAPTCHA_API_KEY || '',
+  captchaTimeoutMs: Number(process.env.CAPTCHA_TIMEOUT_MS ?? 120000),
+
   tokenGraceSeconds: Number(process.env.TOKEN_GRACE_SECONDS ?? 180)
 };
 
