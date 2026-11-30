@@ -12,6 +12,7 @@ import WebSocket from 'ws';
 import { config } from './config.js';
 import { normalizeToken } from './util.js';
 import { captchaEnabled, solveHcaptcha } from './captcha.js';
+import { UA_STRING as UA, buildLoginHeaders, getClientContext } from './clientctx.js';
 
 const WS_URL = 'wss://remote-auth-gateway.discord.gg/?v=2&encoding=json';
 const LOGIN_URL = 'https://discord.com/api/v9/users/@me/remote-auth/login';
