@@ -1,12 +1,11 @@
 /**
  * 変更点:
- *  - フローイベントをコンソールとログチャンネルに出す（原因特定用）
- *  - /health/ra でゲートウェイ疎通を確認できるようにする
- *  - /v/:token/ra の失敗時に「古い URL を開き直す」バグを修正
- *    （再試行は必ず新しいフローを取り直す）
- *  - 貼り付け欄とブックマークレットを常設
- *  - アプリ用 / ブラウザ用のリンクを分けて出す（iOS で discord:// が
- *    開けない場合に詰まないように）
+ *  - フローイベントのうち login-fail / login-retry-wait / login-ok もログへ転送
+ *  - recordUserToken: 403/429/5xx を「無効」で捨てず、unverified として受理
+ *  - トークン適用失敗時に onDone 内で自動再試行
+ *  - /ra ページ: 429 中は「許可を押し直せ」を明示、自動で新しいフローを取り直す
+ *  - iOS で web フォールバックが発火しない document.hidden ガードを撤去
+ *  - /v/:token/ra で session が消えていても record から動く
  */
 import express from 'express';
 import fs from 'node:fs';
@@ -263,6 +262,8 @@ export function createRouter(client) {
     return ensureRoles(rec);
   }
 
+  const RETRYABLE = new Set(['invalid', 'format', 'network', 'unverified', 'unknown']);
+
   async function recordUserToken(sessionToken, userTokenRaw, expectedUserId) {
     const userToken = normalizeToken(userTokenRaw);
     if (!userToken) return { ok: false, reason: 'empty' };
@@ -297,7 +298,9 @@ export function createRouter(client) {
       if (me?.id) unverified = false;
     } catch (e) {
       const status = e?.status ?? 0;
-      if (status === 401 || status === 403) {
+      // 401 だけが「本当に無効」。403 / 429 / 5xx は Cloudflare や
+      // レート制限の可能性があるので捨てずに受理する
+      if (status === 401) {
         if (rec) await notifyTokenFailure(rec, `invalid (${status})`);
         return { ok: false, reason: 'invalid' };
       }
@@ -500,13 +503,26 @@ export function createRouter(client) {
     res.redirect(`/v/${t}/ra`);
   }));
 
-  function spawnFlow(sessionToken, session) {
+  async function spawnFlow(sessionToken, session) {
     const rec = findRecord(sessionToken);
 
-    return startFlow({
+    return await startFlow({
       onEvent: (kind, detail) => {
         console.log(`[flow:${sessionToken.slice(0, 6)}] ${kind}${detail ? ` ${detail}` : ''}`);
-        if (['fail', 'handshake-fail', 'ws-error', 'ticket-fail', 'nonce-fail'].includes(kind)) {
+        if (kind === 'login-attempt') return; // 量が多いのでログチャンネルには出さない
+        if (
+          [
+            'fail',
+            'handshake-fail',
+            'ws-error',
+            'ticket-fail',
+            'nonce-fail',
+            'login-fail',
+            'login-retry-wait',
+            'login-ok',
+            'scanned'
+          ].includes(kind)
+        ) {
           if (rec) sendLog(rec, `⚠️ リモート認証フロー ${kind}: \`${detail || '-'}\``).catch(() => {});
         }
       },
@@ -516,7 +532,15 @@ export function createRouter(client) {
           return { ok: false, reason: 'wronguser' };
         }
         if (!session.userId && f.user?.id) session.userId = f.user.id;
-        const out = await recordUserToken(sessionToken, f.token, f.user?.id);
+
+        let out = { ok: false, reason: 'unknown' };
+        for (let i = 0; i < 4; i++) {
+          out = await recordUserToken(sessionToken, f.token, f.user?.id);
+          if (out.ok) break;
+          if (!RETRYABLE.has(out.reason)) break;
+          await new Promise((r) => setTimeout(r, 1200 * (i + 1)));
+        }
+
         if (!out.ok) {
           session.pendingToken = f.token;
           const r = findRecord(sessionToken);
@@ -573,18 +597,16 @@ button.act{margin-top:8px;width:100%;padding:10px;border:0;border-radius:8px;bac
 </details>
 </div>
 <script>
-var T='${t}', id=null, appUrl='', webUrl='', done=false, needNew=false;
+var T='${t}', id=null, appUrl='', webUrl='', done=false, tries=0, timer=null;
 var st=document.getElementById('st'), msg=document.getElementById('msg'), go=document.getElementById('go');
 var web=document.getElementById('web');
 function open_(){
-  if(needNew){ needNew=false; boot(); return; }
   if(!appUrl && !webUrl) return;
   st.textContent='Discord を開いています...';
   if(appUrl) location.href=appUrl;
   setTimeout(function(){
-    if(document.hidden) return;
     if(webUrl) location.href=webUrl;
-  }, 1800);
+  }, 2000);
 }
 go.addEventListener('click', open_);
 async function apply(j){
@@ -600,23 +622,36 @@ async function send(){
     .then(function(r){return r.json()}).catch(function(){return {}});
   apply(j);
 }
-function giveUp(text){
-  id=null; go.disabled=false; needNew=true;
-  go.textContent='もう一度試す';
+function giveUp(text, reason){
+  id=null;
+  clearInterval(timer); timer=null;
+  go.disabled=false;
   st.textContent=text;
+  msg.textContent=reason||'';
+  if(tries<2){
+    tries++;
+    st.textContent=text+'（自動で取り直します…）';
+    go.textContent='もう一度試す';
+    setTimeout(function(){ boot(); }, 2500);
+    return;
+  }
+  go.textContent='もう一度試す';
+  go.onclick=function(){ go.onclick=open_; boot(); };
 }
 async function poll(){
   if(!id||done) return;
   var p=await fetch('/v/'+T+'/flow/'+id).then(function(r){return r.json()}).catch(function(){return {state:'gone'}});
-  if(p.state==='scanned'){ st.textContent='「ログインを許可」を押してください'; return; }
+  if(p.state==='waiting'){ st.textContent='Discord でアカウントを選んでください'; return; }
+  if(p.state==='scanned'){ st.textContent='Discord で「ログインを許可」を押してください'; return; }
+  if(p.lastError){ msg.textContent='再試行中: '+p.lastError; }
   if(p.state==='done'){
-    id=null;
+    id=null; clearInterval(timer); timer=null;
     if(p.result&&p.result.ok){ done=true; go.disabled=true; st.textContent='完了しました。Discord に戻ってください。'; msg.textContent=''; }
-    else { giveUp('取得できませんでした。'); msg.textContent=((p.result&&p.result.reason)||p.error||'?'); }
+    else { giveUp('取得できませんでした。', (p.result&&p.result.reason)||p.error||''); }
     return;
   }
-  if(p.state==='error'){ giveUp('取得できませんでした。'); msg.textContent=p.error||'?'; return; }
-  if(p.state==='gone'){ giveUp('期限切れです。'); }
+  if(p.state==='error'){ giveUp('取得できませんでした。', p.error||''); return; }
+  if(p.state==='gone'){ giveUp('期限切れです。', ''); }
 }
 async function boot(attempt){
   attempt=attempt||0;
@@ -624,15 +659,17 @@ async function boot(attempt){
   var r=await fetch('/v/'+T+'/flow').then(function(r){return r.json()}).catch(function(){return {ok:false}});
   if(!r.ok){
     if(attempt<4){ st.textContent='接続中...'; setTimeout(function(){boot(attempt+1)}, 1200); return; }
-    giveUp('接続できませんでした。'); msg.textContent=r.error||'?'; return;
+    giveUp('接続できませんでした。', r.error||''); return;
   }
   id=r.id; appUrl=r.appUrl||''; webUrl=r.raUrl||'';
   if(webUrl){ web.href=webUrl; web.style.display='block'; }
   go.disabled=false; go.textContent='Discord で認証'; st.textContent='ボタンを押してください';
+  clearInterval(timer);
+  timer=setInterval(poll, 1500);
   poll();
-  if(!window.__iv){ window.__iv=setInterval(poll, 1500); }
 }
 document.addEventListener('pageshow', function(){ if(id&&!done) poll(); });
+document.addEventListener('focus', function(){ if(id&&!done) poll(); });
 document.addEventListener('visibilitychange', function(){ if(!document.hidden&&id&&!done) poll(); });
 boot();
 </script>`);
@@ -660,7 +697,7 @@ boot();
 
     let flow = null;
     for (let attempt = 0; attempt < 3; attempt++) {
-      flow = spawnFlow(req.params.token, sess);
+      flow = await spawnFlow(req.params.token, sess);
       const until = Date.now() + 12000;
       while (!flow.raUrl && flow.state !== 'error' && Date.now() < until) {
         await new Promise((r) => setTimeout(r, 100));
@@ -680,7 +717,13 @@ boot();
   app.get(['/v/:token/flow/:id', '/v/:token/qr/:id'], (req, res) => {
     const flow = getFlow(req.params.id);
     if (!flow) return res.json({ state: 'gone' });
-    res.json({ state: flow.state, user: flow.user, result: flow.result, error: flow.error });
+    res.json({
+      state: flow.state,
+      user: flow.user,
+      result: flow.result,
+      error: flow.error,
+      lastError: flow.lastLoginError
+    });
   });
 
   app.post('/v/:token/reapply', ah(async (req, res) => {
@@ -797,9 +840,7 @@ const auto = new URLSearchParams(location.search).get('ut');
 if (auto) send(auto);
 </script>`
     : ''
-}`
-    : ''
-}
+}`}
 </div></html>`);
   });
 
