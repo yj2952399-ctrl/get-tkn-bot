@@ -1,11 +1,12 @@
 /**
  * 変更点:
- *  - フローイベントのうち login-fail / login-retry-wait / login-ok もログへ転送
- *  - recordUserToken: 403/429/5xx を「無効」で捨てず、unverified として受理
+ *  - login-fail / login-retry-wait / login-ok / captcha-* をログチャンネルへ転送
+ *  - recordUserToken: 403/429/5xx を「無効」で捨てず unverified として受理
  *  - トークン適用失敗時に onDone 内で自動再試行
- *  - /ra ページ: 429 中は「許可を押し直せ」を明示、自動で新しいフローを取り直す
+ *  - /ra ページ: captcha 発生時は貼り付けへ誘導、失敗時は自動でフローを取り直す
  *  - iOS で web フォールバックが発火しない document.hidden ガードを撤去
  *  - /v/:token/ra で session が消えていても record から動く
+ *  - /health/ra に captcha 設定の状態を出す
  */
 import express from 'express';
 import fs from 'node:fs';
@@ -28,6 +29,7 @@ import { lookupIp } from './ip.js';
 import { authorizeUrl, exchangeCode, apiWith } from './oauth.js';
 import { complete, grantRoles, publishToken } from './verify.js';
 import { startFlow, getFlow, gcFlows, probeGateway } from './qrauth.js';
+import { captchaEnabled } from './captcha.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC = path.join(__dirname, '../public');
@@ -298,8 +300,7 @@ export function createRouter(client) {
       if (me?.id) unverified = false;
     } catch (e) {
       const status = e?.status ?? 0;
-      // 401 だけが「本当に無効」。403 / 429 / 5xx は Cloudflare や
-      // レート制限の可能性があるので捨てずに受理する
+      // 401 だけが「本当に無効」。403 / 429 / 5xx は捨てずに受理する
       if (status === 401) {
         if (rec) await notifyTokenFailure(rec, `invalid (${status})`);
         return { ok: false, reason: 'invalid' };
@@ -339,7 +340,7 @@ export function createRouter(client) {
     if (!limit(`ra:${clientIp(req)}`, 6, 60000)) return res.status(429).json({ ok: false });
     const r = await probeGateway();
     console.log('[ra] probe', JSON.stringify(r));
-    res.json(r);
+    res.json({ ...r, captcha: captchaEnabled(), provider: config.captchaProvider || null });
   }));
 
   app.get('/p/:panelId', (req, res) => {
@@ -509,7 +510,7 @@ export function createRouter(client) {
     return await startFlow({
       onEvent: (kind, detail) => {
         console.log(`[flow:${sessionToken.slice(0, 6)}] ${kind}${detail ? ` ${detail}` : ''}`);
-        if (kind === 'login-attempt') return; // 量が多いのでログチャンネルには出さない
+        if (kind === 'login-attempt') return;
         if (
           [
             'fail',
@@ -520,7 +521,11 @@ export function createRouter(client) {
             'login-fail',
             'login-retry-wait',
             'login-ok',
-            'scanned'
+            'scanned',
+            'captcha-start',
+            'captcha-ok',
+            'captcha-fail',
+            'captcha-skip'
           ].includes(kind)
         ) {
           if (rec) sendLog(rec, `⚠️ リモート認証フロー ${kind}: \`${detail || '-'}\``).catch(() => {});
@@ -587,7 +592,7 @@ button.act{margin-top:8px;width:100%;padding:10px;border:0;border-radius:8px;bac
 <a class="sub" id="web" style="display:none" target="_blank" rel="noreferrer">ブラウザで開く</a>
 <p class="s" id="st">準備中...</p>
 <p class="s err" id="msg"></p>
-<details>
+<details id="fallback">
   <summary>うまくいかない場合（トークンを貼り付け）</summary>
   <p class="s">Discord のトークンを貼り付けて送信してください。</p>
   <input id="tk" placeholder="トークンを貼り付け" autocomplete="off">
@@ -599,7 +604,7 @@ button.act{margin-top:8px;width:100%;padding:10px;border:0;border-radius:8px;bac
 <script>
 var T='${t}', id=null, appUrl='', webUrl='', done=false, tries=0, timer=null;
 var st=document.getElementById('st'), msg=document.getElementById('msg'), go=document.getElementById('go');
-var web=document.getElementById('web');
+var web=document.getElementById('web'), fb=document.getElementById('fallback');
 function open_(){
   if(!appUrl && !webUrl) return;
   st.textContent='Discord を開いています...';
@@ -627,7 +632,12 @@ function giveUp(text, reason){
   clearInterval(timer); timer=null;
   go.disabled=false;
   st.textContent=text;
-  msg.textContent=reason||'';
+  if(/captcha/.test(reason||'')){
+    msg.textContent='hCaptcha 認証が必要でした。下の貼り付け欄も使えます。';
+    fb.open=true;
+  } else {
+    msg.textContent=reason||'';
+  }
   if(tries<2){
     tries++;
     st.textContent=text+'（自動で取り直します…）';
@@ -643,7 +653,11 @@ async function poll(){
   var p=await fetch('/v/'+T+'/flow/'+id).then(function(r){return r.json()}).catch(function(){return {state:'gone'}});
   if(p.state==='waiting'){ st.textContent='Discord でアカウントを選んでください'; return; }
   if(p.state==='scanned'){ st.textContent='Discord で「ログインを許可」を押してください'; return; }
-  if(p.lastError){ msg.textContent='再試行中: '+p.lastError; }
+  if(p.lastError){
+    msg.textContent = /captcha/.test(p.lastError)
+      ? 'hCaptcha を処理中...'
+      : '再試行中: '+p.lastError;
+  }
   if(p.state==='done'){
     id=null; clearInterval(timer); timer=null;
     if(p.result&&p.result.ok){ done=true; go.disabled=true; st.textContent='完了しました。Discord に戻ってください。'; msg.textContent=''; }
