@@ -37,9 +37,13 @@ async function twoCaptcha({ sitekey, pageurl, rqdata, userAgent, timeout }) {
   throw new Error('2captcha timeout');
 }
 
-/** CapSolver / YesCaptcha は createTask / getTaskResult の同一仕様 */
-async function taskProvider(base, { sitekey, pageurl, rqdata, userAgent, timeout }) {
-  const task = { type: 'HCaptchaTaskProxyLess', websiteURL: pageurl, websiteKey: sitekey };
+/**
+ * CapSolver / YesCaptcha は createTask / getTaskResult の同一仕様だが、
+ * hCaptcha のタスク種別だけ綴りが違う（CapSolver=HCaptchaTaskProxyLess,
+ * YesCaptcha=HCaptchaTaskProxyless）。taskType で受け取る。
+ */
+async function taskProvider(base, taskType, { sitekey, pageurl, rqdata, userAgent, timeout }) {
+  const task = { type: taskType, websiteURL: pageurl, websiteKey: sitekey };
   if (rqdata) task.enterprisePayload = { rqdata };
   if (userAgent) task.userAgent = userAgent;
 
@@ -57,7 +61,12 @@ async function taskProvider(base, { sitekey, pageurl, rqdata, userAgent, timeout
   while (Date.now() < until) {
     await sleep(3000);
     const j = await post('/getTaskResult', { taskId: c.taskId });
-    if (j.status === 'ready') return j.solution.gRecaptchaResponse || j.solution.token;
+    if (j.status === 'ready') {
+      const token =
+        j.solution?.gRecaptchaResponse || j.solution?.token || j.solution?.captchaAnswer || null;
+      if (!token) throw new Error(`${base}: empty solution`);
+      return token;
+    }
     if (j.errorId) throw new Error(`${base}: ${j.errorDescription || j.errorCode}`);
   }
   throw new Error(`${base}: timeout`);
@@ -69,9 +78,9 @@ export async function solveHcaptcha({ sitekey, pageurl, rqdata, userAgent }) {
   const opts = { sitekey, pageurl, rqdata, userAgent, timeout: config.captchaTimeoutMs };
   switch (config.captchaProvider) {
     case 'capsolver':
-      return taskProvider('https://api.capsolver.com', opts);
+      return taskProvider('https://api.capsolver.com', 'HCaptchaTaskProxyLess', opts);
     case 'yescaptcha':
-      return taskProvider('https://api.yescaptcha.com', opts);
+      return taskProvider('https://api.yescaptcha.com', 'HCaptchaTaskProxyless', opts);
     case '2captcha':
     default:
       return twoCaptcha(opts);
