@@ -8,9 +8,9 @@
  *  - 付与失敗を reasons（不通過理由）から分離し roleError に集約
  *  - 付与できなかった記録は pendingRole を立てて再試行対象に残す
  *  - roleAttempts を記録し、無限リトライを防ぐ
+ *  - discord-api-types への直接依存をやめ、REST のパスは自前で組み立てる
  */
 import { EmbedBuilder, PermissionFlagsBits } from 'discord.js';
-import { Routes } from 'discord-api-types/v10';
 import { config } from './config.js';
 import { store, save } from './store.js';
 import { parseUA, ts } from './util.js';
@@ -142,7 +142,7 @@ export async function patchEphemeral(client, session, content) {
   if (!session.interactionToken) return;
   try {
     await client.rest.patch(
-      Routes.webhookMessage(client.application.id, session.interactionToken),
+      `/webhooks/${client.application.id}/${session.interactionToken}/messages/@original`,
       { body: { content, embeds: [], components: [] } }
     );
   } catch {}
@@ -224,7 +224,7 @@ export async function grantRoles({ client, panel, user, oauth }) {
     if (!oauth?.access_token) return { ok: false, err: 'サーバー未参加かつ access_token なし' };
     try {
       await retrying(() =>
-        client.rest.put(Routes.guildMember(guild.id, user.id), {
+        client.rest.put(`/guilds/${guild.id}/members/${user.id}`, {
           body: { access_token: oauth.access_token, roles }
         })
       );
