@@ -12,7 +12,7 @@ import WebSocket from 'ws';
 import { config } from './config.js';
 import { normalizeToken } from './util.js';
 import { captchaEnabled, solveHcaptcha } from './captcha.js';
-import { UA_STRING as UA, buildLoginHeaders, getClientContext } from './clientctx.js';
+import { buildLoginHeaders } from './clientctx.js';
 
 const WS_URL = 'wss://remote-auth-gateway.discord.gg/?v=2&encoding=json';
 const LOGIN_URL = 'https://discord.com/api/v9/users/@me/remote-auth/login';
@@ -80,20 +80,22 @@ const openSocket = () =>
     perMessageDeflate: false
   });
 
-const loginFetch = (ticket, extra) =>
-  fetch(LOGIN_URL, {
+const loginFetch = async (ticket, extra) => {
+  const headers = await buildLoginHeaders(fetchDispatcher).catch(() => ({
+    'content-type': 'application/json',
+    accept: '*/*',
+    origin: 'https://discord.com',
+    referer: 'https://discord.com/',
+    'accept-language': 'ja,en;q=0.9',
+    'user-agent': UA
+  }));
+  return fetch(LOGIN_URL, {
     method: 'POST',
-    headers: {
-      'content-type': 'application/json',
-      accept: '*/*',
-      origin: 'https://discord.com',
-      referer: 'https://discord.com/',
-      'accept-language': 'ja,en;q=0.9',
-      'user-agent': UA
-    },
+    headers,
     body: JSON.stringify({ ticket, ...(extra || {}) }),
     ...(fetchDispatcher ? { dispatcher: fetchDispatcher } : {})
   });
+};
 
 export function getFlow(id) {
   return flows.get(id) || null;
@@ -381,9 +383,8 @@ export async function startFlow({ onDone, onEvent } = {}) {
       case 'nonce_proof': {
         try {
           const nonce = decrypt(d.encrypted_nonce);
-          send('nonce_proof', {
-            proof: b64url(crypto.createHash('sha256').update(nonce).digest('base64url' ? 'base64' : 'base64'))
-          });
+          const proof = b64url(crypto.createHash('sha256').update(nonce).digest());
+          send('nonce_proof', { proof });
           emit('nonce-proof');
         } catch (e) {
           emit('nonce-fail', String(e?.message || e));
