@@ -2,6 +2,7 @@
  * 変更点:
  *  - remote-auth/login の 400 captcha-required を検出し、hCaptcha を解いて
  *    captcha_key / captcha_rqtoken 付きで再送する（最大3回解き直し）
+ *  - captcha_rqtoken は初回の 400 にしか来ないため、再試行をまたいで保持する
  *  - 429 は retry-after を待って同一 ticket で粘る
  *  - ソケットを殺さず許可の押し直しを待つ
  *  - 失敗理由を lastLoginError に保持
@@ -304,6 +305,9 @@ export async function startFlow({ onDone, onEvent } = {}) {
         flow.lastLoginError = 'captcha';
         emit('login-fail', `400 captcha-required solve=${solves}`);
 
+        // rqtoken は初回の 400 にしか来ないので、以降の試行でも保持して使い回す
+        const rqtoken = j.captcha_rqtoken || captcha?.captcha_rqtoken || null;
+
         if (!captchaEnabled()) {
           emit('captcha-skip', 'CAPTCHA_PROVIDER / CAPTCHA_API_KEY 未設定');
           return null;
@@ -333,7 +337,7 @@ export async function startFlow({ onDone, onEvent } = {}) {
         emit('captcha-ok', `len=${key?.length || 0}`);
         captcha = {
           captcha_key: key,
-          ...(j.captcha_rqtoken ? { captcha_rqtoken: j.captcha_rqtoken } : {}),
+          ...(rqtoken ? { captcha_rqtoken: rqtoken } : {}),
           ...(j.captcha_session_id ? { captcha_session_id: j.captcha_session_id } : {}),
           ...(j.captcha_rqdata ? { captcha_rqdata: j.captcha_rqdata } : {})
         };
