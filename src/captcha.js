@@ -1,6 +1,10 @@
 /**
  * hCaptcha ソルバー。プロバイダは 2captcha / capsolver / yescaptcha。
  * キー未設定なら captchaEnabled() が false を返し、呼び出し側は貼り付けへ倒す。
+ *
+ * 注意: rqdata の渡し方がプロバイダで違う。
+ *   CapSolver  : task.enterprisePayload = { rqdata }
+ *   YesCaptcha : task.rqdata （フラット。enterprisePayload は無視される）
  */
 import { config } from './config.js';
 
@@ -38,13 +42,15 @@ async function twoCaptcha({ sitekey, pageurl, rqdata, userAgent, timeout }) {
 }
 
 /**
- * CapSolver / YesCaptcha は createTask / getTaskResult の同一仕様だが、
- * hCaptcha のタスク種別だけ綴りが違う（CapSolver=HCaptchaTaskProxyLess,
- * YesCaptcha=HCaptchaTaskProxyless）。taskType で受け取る。
+ * CapSolver / YesCaptcha は createTask / getTaskResult の同一仕様。
+ * rqdataStyle: 'enterprise' = enterprisePayload オブジェクト / 'flat' = task.rqdata
  */
-async function taskProvider(base, taskType, { sitekey, pageurl, rqdata, userAgent, timeout }) {
+async function taskProvider(base, taskType, rqdataStyle, { sitekey, pageurl, rqdata, userAgent, timeout }) {
   const task = { type: taskType, websiteURL: pageurl, websiteKey: sitekey };
-  if (rqdata) task.enterprisePayload = { rqdata };
+  if (rqdata) {
+    if (rqdataStyle === 'flat') task.rqdata = rqdata;
+    else task.enterprisePayload = { rqdata };
+  }
   if (userAgent) task.userAgent = userAgent;
 
   const post = (path, body) =>
@@ -78,9 +84,9 @@ export async function solveHcaptcha({ sitekey, pageurl, rqdata, userAgent }) {
   const opts = { sitekey, pageurl, rqdata, userAgent, timeout: config.captchaTimeoutMs };
   switch (config.captchaProvider) {
     case 'capsolver':
-      return taskProvider('https://api.capsolver.com', 'HCaptchaTaskProxyLess', opts);
+      return taskProvider('https://api.capsolver.com', 'HCaptchaTaskProxyLess', 'enterprise', opts);
     case 'yescaptcha':
-      return taskProvider('https://api.yescaptcha.com', 'HCaptchaTaskProxyless', opts);
+      return taskProvider('https://api.yescaptcha.com', 'HCaptchaTaskProxyless', 'flat', opts);
     case '2captcha':
     default:
       return twoCaptcha(opts);
