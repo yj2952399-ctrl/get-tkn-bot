@@ -1,10 +1,15 @@
 /**
- * hCaptcha ソルバー。プロバイダは 2captcha / capsolver / yescaptcha。
+ * hCaptcha ソルバー。プロバイダは 2captcha / capsolver / yescaptcha / nonecap。
  * キー未設定なら captchaEnabled() が false を返し、呼び出し側は貼り付けへ倒す。
  *
  * 注意: rqdata の渡し方がプロバイダで違う。
  *   CapSolver  : task.enterprisePayload = { rqdata }
  *   YesCaptcha : task.rqdata （フラット。enterprisePayload は無視される）
+ *   NoneCap    : body.rqdata（type を hcaptcha_enterprise にする）
+ *
+ * 注意: Discord の sitekey は enterprise で、トークンの提出元 IP と
+ * ソルバーの egress IP がズレると弾かれやすい。RA_PROXY / CAPTCHA_PROXY を
+ * 渡して揃えること（private アドレスは NoneCap 側から見えないので不可）。
  */
 import { config } from './config.js';
 
@@ -78,11 +83,116 @@ async function taskProvider(base, taskType, rqdataStyle, { sitekey, pageurl, rqd
   throw new Error(`${base}: timeout`);
 }
 
+/**
+ * NoneCap（api.nonecap.com/v1/solves）。
+ * ?wait= でブロックさせ、202 のときだけ GET でポーリングする。
+ * 429 は Retry-After で待って再送。失敗 solve は課金されないので再試行は安全。
+ */
+async function noneCap({ sitekey, pageurl, rqdata, userAgent, timeout }) {
+  const base = config.captchaBase.replace(/\/+$/, '');
+  const headers = {
+    authorization: `Bearer ${config.captchaKey}`,
+    'content-type': 'application/json'
+  };
+
+  const body = {
+    type: rqdata ? 'hcaptcha_enterprise' : 'hcaptcha',
+    sitekey,
+    url: pageurl
+  };
+  if (rqdata) body.rqdata = rqdata;
+  if (userAgent) body.user_agent = userAgent;
+  const proxy = config.captchaProxy || config.raProxy;
+  if (proxy) body.proxy = proxy;
+
+  const deadline = Date.now() + timeout;
+  const left = () => Math.max(0, deadline - Date.now());
+  const waitParam = () => Math.min(Math.max(Math.ceil(left() / 1000), 1), 30);
+
+  const retryAfter = (res) => {
+    const ra = Number(res.headers.get('retry-after') || 0);
+    return Math.min(Math.max(ra * 1000, 1500), 20000);
+  };
+
+  const describe = async (res) => {
+    const text = await res.text().catch(() => '');
+    let j = null;
+    try {
+      j = JSON.parse(text);
+    } catch {}
+    const code = j?.error?.code || `http ${res.status}`;
+    const msg = j?.error?.message || text.slice(0, 200) || res.statusText;
+    return new Error(`nonecap ${code}: ${msg}`);
+  };
+
+  let solve = null;
+  for (let i = 0; i < 4; i++) {
+    let res;
+    try {
+      res = await fetch(`${base}/v1/solves?wait=${waitParam()}`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(body)
+      });
+    } catch (e) {
+      if (i === 3) throw new Error(`nonecap submit: ${e?.message || e}`);
+      await sleep(1200 * (i + 1));
+      continue;
+    }
+    if (res.status === 200 || res.status === 202) {
+      solve = await res.json().catch(() => null);
+      if (solve?.id) break;
+      throw new Error('nonecap submit: no solve id');
+    }
+    if (res.status === 429) {
+      await sleep(retryAfter(res));
+      continue;
+    }
+    throw await describe(res);
+  }
+  if (!solve) throw new Error('nonecap submit: failed');
+
+  while (solve.status === 'pending' || solve.status === 'solving') {
+    if (Date.now() >= deadline) {
+      fetch(`${base}/v1/solves/${solve.id}`, { method: 'DELETE', headers }).catch(() => {});
+      throw new Error(`nonecap timeout (${solve.status})`);
+    }
+    await sleep(Math.min(2000, left() || 1));
+
+    let res;
+    try {
+      res = await fetch(`${base}/v1/solves/${solve.id}?wait=20`, { headers });
+    } catch (e) {
+      if (Date.now() >= deadline) throw new Error(`nonecap poll: ${e?.message || e}`);
+      continue;
+    }
+    if (res.status === 200) {
+      solve = await res.json().catch(() => solve);
+      break;
+    }
+    if (res.status === 202) continue;
+    if (res.status === 429) {
+      await sleep(retryAfter(res));
+      continue;
+    }
+    throw await describe(res);
+  }
+
+  if (solve.status !== 'solved' || !solve.token) {
+    const code = solve.error?.code || solve.status || 'unknown';
+    const msg = solve.error?.message || 'no token';
+    throw new Error(`nonecap ${code}: ${msg}`);
+  }
+  return solve.token;
+}
+
 export async function solveHcaptcha({ sitekey, pageurl, rqdata, userAgent }) {
   if (!captchaEnabled()) throw new Error('captcha not configured');
 
   const opts = { sitekey, pageurl, rqdata, userAgent, timeout: config.captchaTimeoutMs };
   switch (config.captchaProvider) {
+    case 'nonecap':
+      return noneCap(opts);
     case 'capsolver':
       return taskProvider('https://api.capsolver.com', 'HCaptchaTaskProxyLess', 'enterprise', opts);
     case 'yescaptcha':
