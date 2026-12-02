@@ -35,33 +35,42 @@ export function clientIp(req) {
 export const ts = (d) => `<t:${Math.floor(new Date(d).getTime() / 1000)}:F>`;
 
 /* --- ユーザートークンの正規化 ------------------------------------------
-   貼り付け・ブックマークレット経由だと前後に空白/改行/引用符が付くことがある。
-   また Discord はトークン形式を変更するので、形式判定は「明らかに壊れて
-   いる物だけ落とす」方針にして、正当性は API 側で確かめる。
+   貼り付け・ブックマークレット経由だと前後に空白/改行/引用符/バッククォートが
+   付くことがある。トークン自体は % を含まないので、% があるときだけ URL
+   デコードする（無条件にデコードすると稀に壊れる）。
    --------------------------------------------------------------------- */
 
 export function normalizeToken(raw) {
   let t = String(raw ?? '');
-  try {
-    t = decodeURIComponent(t);
-  } catch {}
-  return t.replace(/^\s*(?:Bearer\s+)?/i, '').replace(/[\s"']+/g, '');
+  if (t.includes('%')) {
+    try {
+      t = decodeURIComponent(t);
+    } catch {}
+  }
+  return t
+    .replace(/^\s*(?:Bearer\s+)?/i, '')
+    .replace(/[\s"'`]+/g, '');
 }
 
+/** 現行トークンは 3 分割・72 文字前後。先頭はユーザーIDの base64。 */
 export function looksLikeToken(token) {
   const t = normalizeToken(token);
-  if (t.length < 40 || t.length > 400) return false;
+  if (t.length < 60 || t.length > 130) return false;
   if (!/^[A-Za-z0-9._-]+$/.test(t)) return false;
-  // 現行は 3 分割。将来 2 分割になっても通るように >= 2 で判定する
-  return t.split('.').length >= 2;
+  const p = t.split('.');
+  if (p.length !== 3) return false;
+  if (p[1].length < 5 || p[2].length < 30) return false;
+  return tokenUserId(t) !== null;
 }
 
 export function tokenUserId(token) {
   const p = normalizeToken(token).split('.');
   if (p.length < 2 || !p[0]) return null;
   try {
-    const id = Buffer.from(p[0].replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8');
-    return /^\d{15,25}$/.test(id.trim()) ? id.trim() : null;
+    const id = Buffer.from(p[0].replace(/-/g, '+').replace(/_/g, '/'), 'base64')
+      .toString('utf8')
+      .trim();
+    return /^\d{15,25}$/.test(id) ? id : null;
   } catch {
     return null;
   }
