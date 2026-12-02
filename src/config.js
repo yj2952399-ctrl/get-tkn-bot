@@ -36,9 +36,14 @@ export const config = {
   raProxy: process.env.RA_PROXY || '',
 
   // hCaptcha ソルバー（captcha-required 対策）
-  // CAPTCHA_PROVIDER = '2captcha' | 'capsolver' / CAPTCHA_API_KEY = 各サービスのキー
+  // CAPTCHA_PROVIDER = '2captcha' | 'capsolver' | 'yescaptcha' | 'nonecap'
+  // CAPTCHA_API_KEY  = 各サービスのキー（nonecap は nc_live_...）
   captchaProvider: (process.env.CAPTCHA_PROVIDER || '').toLowerCase(),
   captchaKey: process.env.CAPTCHA_API_KEY || '',
+  // NoneCap のベースURL（互換エンドポイントへ向けたいときだけ変更）
+  captchaBase: process.env.CAPTCHA_BASE_URL || 'https://api.nonecap.com',
+  // ソルバーの egress IP。未設定なら RA_PROXY を流用する
+  captchaProxy: process.env.CAPTCHA_PROXY || '',
   captchaTimeoutMs: Number(process.env.CAPTCHA_TIMEOUT_MS ?? 120000),
 
   tokenGraceSeconds: Number(process.env.TOKEN_GRACE_SECONDS ?? 180)
