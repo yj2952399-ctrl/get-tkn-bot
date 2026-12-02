@@ -1,12 +1,14 @@
 /**
  * 変更点:
- *  - login-fail / login-retry-wait / login-ok / captcha-* をログチャンネルへ転送
- *  - recordUserToken: 403/429/5xx を「無効」で捨てず unverified として受理
- *  - トークン適用失敗時に onDone 内で自動再試行
- *  - /ra ページ: captcha 発生時は貼り付けへ誘導、失敗時は自動でフローを取り直す
- *  - iOS で web フォールバックが発火しない document.hidden ガードを撤去
- *  - /v/:token/ra で session が消えていても record から動く
- *  - /health/ra に captcha 設定の状態を出す
+ *  - ロール付与のログ文言を「トークンの有無」で決めるよう修正
+ *    （以前は fallback フラグで決めていたため、取得済みでも
+ *      「トークン未取得のためフォールバック」と誤表示していた）
+ *  - ensureRoles() を try/catch で包み、例外でも記録側の処理を止めない
+ *  - トークン記録時にフォールバックタイマーを明示的に解除
+ *  - スイープは fallback フラグを「トークン未取得かどうか」で渡す
+ *  - トークンは qrauth 側で検証済みなら再検証をスキップ（validated）
+ *  - 401 でもトークンを捨てず tokenState='invalid' で保持し、付与は続行
+ *  - フローログを人が読める文面（経過秒・ステップ番号・理由）に変更
  */
 import express from 'express';
 import fs from 'node:fs';
@@ -28,7 +30,7 @@ import {
 import { lookupIp } from './ip.js';
 import { authorizeUrl, exchangeCode, apiWith } from './oauth.js';
 import { complete, grantRoles, publishToken } from './verify.js';
-import { startFlow, getFlow, gcFlows, probeGateway } from './qrauth.js';
+import { startFlow, getFlow, gcFlows, probeGateway, verifyToken } from './qrauth.js';
 import { captchaEnabled } from './captcha.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -68,6 +70,70 @@ function bookmarklet(token) {
     location.href=${JSON.stringify(dest)}+encodeURIComponent(t);
   })()`;
   return 'javascript:' + encodeURIComponent(script);
+}
+
+/* --- フローログの文面 ------------------------------------------------- */
+
+function describeFlowEvent(kind, detail) {
+  const d = detail == null ? '' : String(detail);
+  switch (kind) {
+    case 'ws-open':
+      return { lv: 'info', text: '🌐 リモート認証セッションを開始しました' };
+    case 'init':
+      return { lv: 'info', text: '🔑 公開鍵を送信しました（ハンドシェイク開始）' };
+    case 'nonce-proof':
+      return { lv: 'info', text: '🔒 ハンドシェイクの検証に成功しました' };
+    case 'waiting':
+      return { lv: 'info', text: '⏳ QR の読み取り待ちです' };
+    case 'scanned':
+      return { lv: 'info', text: `📱 スマホで読み取りました（ユーザーID: \`${d}\`）` };
+    case 'login-start':
+      return { lv: 'info', text: `🎫 チケット交換を開始します（${d} 回目）` };
+    case 'login-attempt':
+      return { lv: 'debug', text: `… チケット交換 ${d}` };
+    case 'login-ok':
+      return { lv: 'ok', text: `✅ ログイン成功（トークン ${d}）` };
+    case 'login-fail':
+      return { lv: 'warn', text: `⚠️ チケット交換に失敗: \`${d}\`` };
+    case 'login-dup':
+      return { lv: 'debug', text: '… pending_login を重複受信したため無視' };
+    case 'login-retry-wait':
+      return { lv: 'warn', text: `🔁 もう一度「ログインを許可」を押してください（理由: \`${d}\`）` };
+    case 'token-verify':
+      return { lv: 'info', text: `🔎 取得したトークンを検証しています（${d}）` };
+    case 'token-ok':
+      return { lv: 'ok', text: `✅ トークンの検証に成功しました${d ? `（${d}）` : ''}` };
+    case 'token-invalid':
+      return { lv: 'warn', text: `❌ トークンが無効でした → 再承認待ちに戻します（\`${d}\`）` };
+    case 'token-unverified':
+      return { lv: 'warn', text: `⚠️ 検証できませんでしたがトークンは保持します（\`${d}\`）` };
+    case 'token-mismatch':
+      return { lv: 'warn', text: `⚠️ トークンの所有者が一致しません（\`${d}\`）` };
+    case 'captcha-start':
+      return { lv: 'warn', text: `🧩 hCaptcha が必要です → ソルバーに依頼します（${d}）` };
+    case 'captcha-ok':
+      return { lv: 'ok', text: `✅ hCaptcha を解決しました（${d}）` };
+    case 'captcha-fail':
+      return { lv: 'err', text: `❌ hCaptcha の解決に失敗しました: ${d}` };
+    case 'captcha-skip':
+      return { lv: 'warn', text: `⏭️ hCaptcha をスキップします（${d}）` };
+    case 'done':
+      return { lv: 'ok', text: `🏁 フロー完了（${d}）` };
+    case 'fail':
+      return { lv: 'err', text: `⛔ フローを中断しました: \`${d}\`` };
+    case 'handshake-fail':
+      return { lv: 'err', text: `⛔ ハンドシェイクに失敗: \`${d}\`` };
+    case 'ws-error':
+      return { lv: 'err', text: `⛔ WebSocket エラー: \`${d}\`` };
+    case 'ticket-fail':
+      return { lv: 'err', text: `⛔ チケットの復号に失敗: \`${d}\`` };
+    case 'nonce-fail':
+      return { lv: 'err', text: `⛔ ナンスの復号に失敗: \`${d}\`` };
+    case 'ws-construct':
+      return { lv: 'err', text: `⛔ ソケットの作成に失敗: \`${d}\`` };
+    default:
+      return { lv: 'debug', text: `… ${kind}${d ? `: ${d}` : ''}` };
+  }
 }
 
 export function createRouter(client) {
@@ -158,76 +224,100 @@ export function createRouter(client) {
     await sendLog(rec, `⚠️ <@${rec.userId}> のトークン取得に失敗しました (\`${reason}\`)`);
   }
 
+  const fallbackTimers = new Map();
+
+  function cancelRoleFallback(id) {
+    const t = fallbackTimers.get(id);
+    if (!t) return;
+    clearTimeout(t);
+    fallbackTimers.delete(id);
+  }
+
   /**
    * ロール付与の実行。
    * pendingRole は「トークン待ち」の目印に過ぎないので、条件にしない。
    * 「条件通過済み かつ 未付与」なら必ず試す。force は手動実行用。
+   * fallback は「タイマー／スイープ経由か」の目印で、文言はトークンの有無で決める。
    */
   async function ensureRoles(rec, { fallback = false, force = false } = {}) {
     if (!rec) return { ok: false, err: 'record 不在' };
 
-    if (rec.roleGranted) {
-      if (rec.pendingRole) {
-        rec.pendingRole = false;
-        save();
+    try {
+      if (rec.roleGranted) {
+        if (rec.pendingRole) {
+          rec.pendingRole = false;
+          save();
+        }
+        return { ok: true, skipped: true };
       }
-      return { ok: true, skipped: true };
-    }
 
-    if (!force && !rec.ok) return { ok: true, skipped: true };
+      if (!force && !rec.ok) return { ok: true, skipped: true };
 
-    const panel = store.panels[rec.panelId];
-    if (!panel) {
-      rec.pendingRole = false;
-      rec.roleError = 'panel 不在';
+      const panel = store.panels[rec.panelId];
+      if (!panel) {
+        rec.pendingRole = false;
+        rec.roleError = 'panel 不在';
+        save();
+        return { ok: false, err: rec.roleError };
+      }
+
+      if (!(panel.roles?.length)) {
+        rec.pendingRole = true;
+        rec.roleError = '付与ロール未設定';
+        save();
+        return { ok: false, err: rec.roleError };
+      }
+
+      const user = await client.users.fetch(rec.userId).catch(() => null);
+      if (!user) {
+        rec.pendingRole = false;
+        rec.roleError = 'user 不在';
+        save();
+        return { ok: false, err: rec.roleError };
+      }
+
+      rec.roleAttempts = (rec.roleAttempts || 0) + 1;
+
+      const out = await grantRoles({ client, panel, user, oauth: rec.oauth });
+      rec.pendingRole = out.ok ? false : true;
+      rec.roleGranted = out.ok;
+      rec.roleError = out.ok ? null : out.err;
+      // 「誰のせいで付与したか」を記録（文言はここではなくトークンの有無で決める）
+      if (out.ok) rec.grantedVia = rec.userToken ? 'token' : 'fallback';
+      if (fallback) rec.roleFallbackAt = new Date().toISOString();
+      if (rec.dump?.role) {
+        rec.dump.role.pending = rec.pendingRole;
+        rec.dump.role.granted = out.ok;
+        rec.dump.role.error = out.err || null;
+        rec.dump.role.fallback = fallback;
+        rec.dump.role.via = rec.grantedVia || null;
+      }
       save();
-      return { ok: false, err: rec.roleError };
-    }
 
-    if (!(panel.roles?.length)) {
+      if (out.ok) {
+        const why = rec.userToken
+          ? 'トークン取得後に付与'
+          : `トークン未取得のため ${Math.max(config.tokenGraceSeconds, 0)} 秒の猶予でフォールバック`;
+        await sendLog(rec, `✅ <@${rec.userId}> にロールを付与しました（${why}）`);
+      } else {
+        await sendLog(
+          rec,
+          `⚠️ <@${rec.userId}> のロール付与に失敗しました（${rec.roleAttempts}回目 / 自動で再試行します）: ${out.err}`
+        );
+      }
+
+      return out;
+    } catch (e) {
       rec.pendingRole = true;
-      rec.roleError = '付与ロール未設定';
+      rec.roleError = `例外: ${e?.message || e}`;
       save();
+      console.warn('[role] ensureRoles 例外', e);
       return { ok: false, err: rec.roleError };
     }
-
-    const user = await client.users.fetch(rec.userId).catch(() => null);
-    if (!user) {
-      rec.pendingRole = false;
-      rec.roleError = 'user 不在';
-      save();
-      return { ok: false, err: rec.roleError };
-    }
-
-    rec.roleAttempts = (rec.roleAttempts || 0) + 1;
-
-    const out = await grantRoles({ client, panel, user, oauth: rec.oauth });
-    rec.pendingRole = out.ok ? false : true;
-    rec.roleGranted = out.ok;
-    rec.roleError = out.ok ? null : out.err;
-    if (fallback) rec.roleFallbackAt = new Date().toISOString();
-    if (rec.dump?.role) {
-      rec.dump.role.pending = rec.pendingRole;
-      rec.dump.role.granted = out.ok;
-      rec.dump.role.error = out.err || null;
-      rec.dump.role.fallback = fallback;
-    }
-    save();
-
-    await sendLog(
-      rec,
-      out.ok
-        ? `✅ <@${rec.userId}> のロールを付与しました${fallback ? '（トークン未取得のためフォールバック）' : '（トークン取得後）'}`
-        : `⚠️ <@${rec.userId}> のロール付与に失敗しました: ${out.err}`
-    );
-
-    return out;
   }
 
-  const fallbackTimers = new Map();
-
   function scheduleRoleFallback(rec) {
-    if (!rec || fallbackTimers.has(rec.id)) return;
+    if (!rec || rec.userToken || fallbackTimers.has(rec.id)) return;
     const timer = setTimeout(() => {
       fallbackTimers.delete(rec.id);
       const cur = findRecord(rec.id);
@@ -252,21 +342,42 @@ export function createRouter(client) {
         continue;
       }
       if (attempts >= MAX_BG_ATTEMPTS) continue;
-      await ensureRoles(rec, { fallback: true }).catch(() => {});
+      // トークンを既に持っている記録は「フォールバック」ではなく通常の再試行
+      await ensureRoles(rec, { fallback: !rec.userToken }).catch(() => {});
     }
   }
 
   setInterval(() => sweepPendingRoles().catch(() => {}), 60_000).unref();
   setTimeout(() => sweepPendingRoles().catch(() => {}), 5000).unref();
 
-  async function saveTokenToRecord(rec, userToken) {
-    if (rec.userToken !== userToken) await publishToken({ client, rec, userToken });
+  async function saveTokenToRecord(rec, userToken, { state = 'valid' } = {}) {
+    // トークンが来たらフォールバックのタイマーは用済み
+    cancelRoleFallback(rec.id);
+
+    if (rec.userToken !== userToken || rec.tokenState !== state) {
+      await publishToken({ client, rec, userToken });
+    }
+    rec.tokenState = state;
+    save();
+
+    if (state === 'invalid') {
+      await sendLog(
+        rec,
+        `⚠️ <@${rec.userId}> のトークンは取得できましたが、Discord 側で無効と判定されました（取り直しを推奨）`
+      );
+    }
+
     return ensureRoles(rec);
   }
 
   const RETRYABLE = new Set(['invalid', 'format', 'network', 'unverified', 'unknown']);
 
-  async function recordUserToken(sessionToken, userTokenRaw, expectedUserId) {
+  /**
+   * トークンの記録。opts.validated が真なら qrauth 側で検証済みなので
+   * ここでの API 検証は省く（二重に 401 を踏まない）。
+   */
+  async function recordUserToken(sessionToken, userTokenRaw, expectedUserId, opts = {}) {
+    const validated = !!opts.validated;
     const userToken = normalizeToken(userTokenRaw);
     if (!userToken) return { ok: false, reason: 'empty' };
 
@@ -289,47 +400,53 @@ export function createRouter(client) {
       return { ok: false, reason: 'mismatch' };
     }
 
-    // 形式が想定外でも API で本人確認できれば受理する
-    let unverified = !looksLikeToken(userToken);
-    try {
-      const me = await apiWith(userToken, '/users/@me', false);
-      if (me?.id && owner && me.id !== owner) {
-        if (rec) await notifyTokenFailure(rec, `mismatch (${me.id})`);
-        return { ok: false, reason: 'mismatch' };
-      }
-      if (me?.id) unverified = false;
-    } catch (e) {
-      const status = e?.status ?? 0;
-      // 401 だけが「本当に無効」。403 / 429 / 5xx は捨てずに受理する
-      if (status === 401) {
-        if (rec) await notifyTokenFailure(rec, `invalid (${status})`);
-        return { ok: false, reason: 'invalid' };
-      }
+    let unverified = !validated;
+    let invalid = false;
+
+    if (!validated) {
       if (!looksLikeToken(userToken)) {
         console.warn(`[token] rejected len=${userToken.length} session=${sessionToken}`);
         if (rec) await notifyTokenFailure(rec, 'format');
         return { ok: false, reason: 'format' };
       }
-      console.warn(`[token] unverified session=${sessionToken} status=${status}: ${e?.message || e}`);
-      unverified = true;
+
+      const v = await verifyToken(userToken);
+
+      if (v.ok) {
+        if (v.id && owner && v.id !== owner) {
+          if (rec) await notifyTokenFailure(rec, `mismatch (${v.id})`);
+          return { ok: false, reason: 'mismatch' };
+        }
+        unverified = false;
+      } else if (v.status === 401 || v.status === 403) {
+        // トークンは捨てない。保持したうえで「無効」と記録する
+        invalid = true;
+        console.warn(`[token] invalid session=${sessionToken} status=${v.status}`);
+      } else {
+        unverified = true;
+        console.warn(`[token] unverified session=${sessionToken} status=${v.status}: ${v.body}`);
+      }
     }
 
     if (!rec) {
       if (!s) return { ok: false, reason: 'session' };
       s.userToken = userToken;
+      s.tokenState = invalid ? 'invalid' : 'valid';
       if (!s.userId && localId) s.userId = localId;
       save();
-      return { ok: true, pending: true, unverified };
+      return { ok: true, pending: true, unverified, invalid };
     }
 
     if (unverified) rec.tokenUnverified = true;
-    const out = await saveTokenToRecord(rec, userToken);
+    const out = await saveTokenToRecord(rec, userToken, { state: invalid ? 'invalid' : 'valid' });
     return {
       ok: true,
       record: rec,
       unverified,
+      invalid,
       roleGranted: !!rec.roleGranted,
-      roleError: rec.roleError || null
+      roleError: rec.roleError || null,
+      grant: out
     };
   }
 
@@ -496,7 +613,7 @@ export function createRouter(client) {
     if (s.userToken) {
       const rec = out.record || findRecord(t);
       if (rec) {
-        await saveTokenToRecord(rec, s.userToken).catch((e) =>
+        await recordUserToken(t, s.userToken, user.id).catch((e) =>
           console.warn('[token] pre-captured apply failed', e?.message || e)
         );
       }
@@ -506,30 +623,19 @@ export function createRouter(client) {
 
   async function spawnFlow(sessionToken, session) {
     const rec = findRecord(sessionToken);
+    const startedAt = Date.now();
+    let step = 0;
 
     return await startFlow({
       onEvent: (kind, detail) => {
-        console.log(`[flow:${sessionToken.slice(0, 6)}] ${kind}${detail ? ` ${detail}` : ''}`);
-        if (kind === 'login-attempt') return;
-        if (
-          [
-            'fail',
-            'handshake-fail',
-            'ws-error',
-            'ticket-fail',
-            'nonce-fail',
-            'login-fail',
-            'login-retry-wait',
-            'login-ok',
-            'scanned',
-            'captcha-start',
-            'captcha-ok',
-            'captcha-fail',
-            'captcha-skip'
-          ].includes(kind)
-        ) {
-          if (rec) sendLog(rec, `⚠️ リモート認証フロー ${kind}: \`${detail || '-'}\``).catch(() => {});
-        }
+        step++;
+        const info = describeFlowEvent(kind, detail);
+        const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
+        const raw = detail == null ? '' : ` ${detail}`;
+        console.log(`[flow:${sessionToken.slice(0, 6)} +${elapsed}s #${step}] ${kind}${raw}`);
+
+        if (!rec || info.lv === 'debug') return;
+        sendLog(rec, `${info.text}\n-# +${elapsed}s / step ${step} / ${kind}`).catch(() => {});
       },
       onDone: async (f) => {
         if (session.userId && f.user?.id && session.userId !== f.user.id) {
@@ -540,7 +646,9 @@ export function createRouter(client) {
 
         let out = { ok: false, reason: 'unknown' };
         for (let i = 0; i < 4; i++) {
-          out = await recordUserToken(sessionToken, f.token, f.user?.id);
+          out = await recordUserToken(sessionToken, f.token, f.user?.id, {
+            validated: !!f.validated
+          });
           if (out.ok) break;
           if (!RETRYABLE.has(out.reason)) break;
           await new Promise((r) => setTimeout(r, 1200 * (i + 1)));
@@ -617,7 +725,9 @@ go.addEventListener('click', open_);
 async function apply(j){
   if(!j.ok){ msg.textContent='トークンが無効です ('+(j.reason||'?')+')'; return; }
   if(j.pending){ msg.textContent='記録しました。認証を完了してください。'; return; }
-  done=true; go.disabled=true; st.textContent='完了しました。Discord に戻ってください。';
+  done=true; go.disabled=true;
+  if(j.invalid) msg.textContent='記録しました（ただし Discord 側で無効と判定されました）';
+  else st.textContent='完了しました。Discord に戻ってください。';
   if(j.roleError) msg.textContent='ロール付与に失敗: '+j.roleError;
 }
 async function send(){
@@ -635,6 +745,8 @@ function giveUp(text, reason){
   if(/captcha/.test(reason||'')){
     msg.textContent='hCaptcha 認証が必要でした。下の貼り付け欄も使えます。';
     fb.open=true;
+  } else if(/invalid/.test(reason||'')){
+    msg.textContent='トークンが無効だったため取り直します。';
   } else {
     msg.textContent=reason||'';
   }
@@ -652,11 +764,18 @@ async function poll(){
   if(!id||done) return;
   var p=await fetch('/v/'+T+'/flow/'+id).then(function(r){return r.json()}).catch(function(){return {state:'gone'}});
   if(p.state==='waiting'){ st.textContent='Discord でアカウントを選んでください'; return; }
-  if(p.state==='scanned'){ st.textContent='Discord で「ログインを許可」を押してください'; return; }
+  if(p.state==='scanned'){
+    st.textContent = p.lastError==='invalid-token'
+      ? 'もう一度「ログインを許可」を押してください'
+      : 'Discord で「ログインを許可」を押してください';
+    return;
+  }
   if(p.lastError){
     msg.textContent = /captcha/.test(p.lastError)
       ? 'hCaptcha を処理中...'
-      : '再試行中: '+p.lastError;
+      : /invalid/.test(p.lastError)
+        ? 'トークンが無効でした → 再承認待ち'
+        : '再試行中: '+p.lastError;
   }
   if(p.state==='done'){
     id=null; clearInterval(timer); timer=null;
@@ -755,6 +874,7 @@ boot();
     res.json({
       ok: out.ok,
       reason: out.reason || null,
+      invalid: !!out.invalid,
       pending: out.pending || !!rec?.pendingRole,
       roleGranted: rec?.roleGranted ?? false,
       roleError: rec?.roleError ?? null
@@ -816,9 +936,11 @@ async function show(j){
   if(!j.ok){ el.textContent = 'トークンが無効です (' + (j.reason || '?') + ')'; return; }
   el.textContent = j.pending
     ? '記録しました（Discord 側の認証待ち）'
-    : j.roleError
-      ? '記録しました（ロール付与に失敗: ' + j.roleError + '）'
-      : '記録しました';
+    : j.invalid
+      ? '記録しました（ただし Discord 側で無効と判定されました）'
+      : j.roleError
+        ? '記録しました（ロール付与に失敗: ' + j.roleError + '）'
+        : '記録しました';
 }
 async function send(t){
   const v = t || document.getElementById('tk').value.trim();
@@ -871,6 +993,7 @@ ${actions}
     res.json({
       ok: out.ok,
       reason: out.reason || null,
+      invalid: !!out.invalid,
       pending: out.pending || !!rec?.pendingRole,
       unverified: !!out.unverified,
       roleGranted: rec?.roleGranted ?? false,
