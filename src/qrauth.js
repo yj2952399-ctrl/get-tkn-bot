@@ -1,22 +1,28 @@
 /**
  * 変更点:
- *  - remote-auth/login の 400 captcha-required を検出し、hCaptcha を解いて
- *    captcha_key / captcha_rqtoken 付きで再送する（最大3回解き直し）
- *  - captcha_rqtoken は初回の 400 にしか来ないため、再試行をまたいで保持する
+ *  - 取得したトークンを「ログイン時と同じコンテキスト（x-fingerprint / クッキー）」で
+ *    検証する verifyToken() を追加。401 は Discord 側の反映待ちがあるので
+ *    0.8s/1.8s/3.5s/6s とバックオフして最大5回まで再確認する
+ *  - それでも 401/403 のときはソケットを閉じずに再承認待ちへ戻す
+ *    （新しいチケットで取り直せる。トークンは捨てない）
+ *  - ローカルでも「トークン先頭のID == pending_ticket のID」を照合し、
+ *    食い違えば再承認待ちにする
+ *  - captcha は rqtoken だけ保持し、rqdata / captcha_session_id は毎回の
+ *    400 応答で更新する（古い組み合わせは無効トークンの温床）
  *  - 429 は retry-after を待って同一 ticket で粘る
- *  - ソケットを殺さず許可の押し直しを待つ
- *  - 失敗理由を lastLoginError に保持
+ *  - 失敗理由を lastLoginError に保持し、イベント詳細を厚くする
  *  - RA_PROXY 設定時は WS もログイン POST もプロキシ経由
  */
 import crypto from 'node:crypto';
 import WebSocket from 'ws';
 import { config } from './config.js';
-import { normalizeToken } from './util.js';
+import { normalizeToken, tokenUserId } from './util.js';
 import { captchaEnabled, solveHcaptcha } from './captcha.js';
 import { buildLoginHeaders } from './clientctx.js';
 
 const WS_URL = 'wss://remote-auth-gateway.discord.gg/?v=2&encoding=json';
 const LOGIN_URL = 'https://discord.com/api/v9/users/@me/remote-auth/login';
+const ME_URL = 'https://discord.com/api/v9/users/@me';
 const TTL = 5 * 60 * 1000;
 const INIT_TIMEOUT = 15 * 1000;
 const SCAN_TIMEOUT = 240 * 1000;
@@ -24,6 +30,8 @@ const REAPPROVE_TIMEOUT = 180 * 1000;
 const LOGIN_BUDGET = 100 * 1000;
 const MAX_LOGIN_ATTEMPTS = 30;
 const MAX_CAPTCHA_SOLVES = 3;
+const MAX_TOKEN_RETRIES = 2;
+const VERIFY_DELAYS = [0, 800, 1800, 3500, 6000];
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 
@@ -57,6 +65,15 @@ async function initProxy() {
 
 const ensureProxy = () => (proxyReady ||= initProxy());
 
+const FALLBACK_HEADERS = () => ({
+  'content-type': 'application/json',
+  accept: '*/*',
+  origin: 'https://discord.com',
+  referer: 'https://discord.com/',
+  'accept-language': 'ja,en;q=0.9',
+  'user-agent': UA
+});
+
 const b64url = (buf) =>
   buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 
@@ -82,14 +99,7 @@ const openSocket = () =>
   });
 
 const loginFetch = async (ticket, extra) => {
-  const headers = await buildLoginHeaders(fetchDispatcher).catch(() => ({
-    'content-type': 'application/json',
-    accept: '*/*',
-    origin: 'https://discord.com',
-    referer: 'https://discord.com/',
-    'accept-language': 'ja,en;q=0.9',
-    'user-agent': UA
-  }));
+  const headers = await buildLoginHeaders(fetchDispatcher).catch(FALLBACK_HEADERS);
   return fetch(LOGIN_URL, {
     method: 'POST',
     headers,
@@ -97,6 +107,45 @@ const loginFetch = async (ticket, extra) => {
     ...(fetchDispatcher ? { dispatcher: fetchDispatcher } : {})
   });
 };
+
+/**
+ * トークン検証。ログイン POST と同じコンテキストで叩くのが重要。
+ * 401 は「反映待ち」のことがあるため即断せず、間隔を空けて再確認する。
+ * 戻り値: { ok, status, body, id }
+ */
+export async function verifyToken(token, { budgetMs = 22000 } = {}) {
+  const until = Date.now() + budgetMs;
+  let last = { ok: false, status: 0, body: '' };
+
+  for (let i = 0; i < VERIFY_DELAYS.length; i++) {
+    if (VERIFY_DELAYS[i]) await sleep(VERIFY_DELAYS[i]);
+    if (Date.now() > until) break;
+
+    const headers = await buildLoginHeaders(fetchDispatcher).catch(FALLBACK_HEADERS);
+    let r;
+    try {
+      r = await fetch(ME_URL, {
+        headers: { ...headers, authorization: token, accept: 'application/json' },
+        ...(fetchDispatcher ? { dispatcher: fetchDispatcher } : {})
+      });
+    } catch (e) {
+      last = { ok: false, status: 0, body: `network: ${e?.message || e}` };
+      continue;
+    }
+
+    if (r.ok) {
+      const j = await r.json().catch(() => null);
+      return { ok: true, status: r.status, body: '', id: j?.id || null };
+    }
+
+    const body = await r.text().catch(() => '');
+    last = { ok: false, status: r.status, body: body.slice(0, 200) };
+
+    if (r.status !== 401 && r.status !== 429 && r.status < 500) break;
+  }
+
+  return last;
+}
 
 export function getFlow(id) {
   return flows.get(id) || null;
@@ -182,10 +231,14 @@ export async function startFlow({ onDone, onEvent } = {}) {
     appUrl: null,
     user: null,
     token: null,
+    validated: false,
     result: null,
     error: null,
     lastLoginError: null,
     loginAttempts: 0,
+    tokenChecks: 0,
+    captchaRqdata: null,
+    captchaSessionId: null,
     events: [],
     ws: null,
     heartbeat: null,
@@ -301,12 +354,20 @@ export async function startFlow({ onDone, onEvent } = {}) {
       } catch {}
 
       /* --- hCaptcha --- */
-      if (r.status === 400 && Array.isArray(j?.captcha_key) && j.captcha_key.includes('captcha-required')) {
+      if (
+        r.status === 400 &&
+        Array.isArray(j?.captcha_key) &&
+        j.captcha_key.includes('captcha-required')
+      ) {
         flow.lastLoginError = 'captcha';
-        emit('login-fail', `400 captcha-required solve=${solves}`);
+        emit('login-fail', `400 captcha-required (solve=${solves})`);
 
-        // rqtoken は初回の 400 にしか来ないので、以降の試行でも保持して使い回す
+        // rqtoken は最初の 400 でしか来ないので保持して使い回す。
+        // rqdata / captcha_session_id は毎回の応答で更新する（古いままだと
+        // 200 が返っても中身が無効なトークンになる）。
         const rqtoken = j.captcha_rqtoken || captcha?.captcha_rqtoken || null;
+        if (j.captcha_rqdata) flow.captchaRqdata = j.captcha_rqdata;
+        if (j.captcha_session_id) flow.captchaSessionId = j.captcha_session_id;
 
         if (!captchaEnabled()) {
           emit('captcha-skip', 'CAPTCHA_PROVIDER / CAPTCHA_API_KEY 未設定');
@@ -317,14 +378,14 @@ export async function startFlow({ onDone, onEvent } = {}) {
 
         // 解いている間にタイマーが切れないように延長
         arm(LOGIN_BUDGET + config.captchaTimeoutMs + 15000);
-        emit('captcha-start', `${config.captchaProvider} #${solves}`);
+        emit('captcha-start', `${config.captchaProvider} #${solves}/${MAX_CAPTCHA_SOLVES}`);
 
         let key;
         try {
           key = await solveHcaptcha({
             sitekey: j.captcha_sitekey,
             pageurl: 'https://discord.com',
-            rqdata: j.captcha_rqdata,
+            rqdata: j.captcha_rqdata || flow.captchaRqdata,
             userAgent: UA
           });
         } catch (e) {
@@ -334,12 +395,12 @@ export async function startFlow({ onDone, onEvent } = {}) {
         }
         if (flow.state === 'error') return null;
 
-        emit('captcha-ok', `len=${key?.length || 0}`);
+        emit('captcha-ok', `key=${key?.length || 0}`);
         captcha = {
           captcha_key: key,
           ...(rqtoken ? { captcha_rqtoken: rqtoken } : {}),
-          ...(j.captcha_session_id ? { captcha_session_id: j.captcha_session_id } : {}),
-          ...(j.captcha_rqdata ? { captcha_rqdata: j.captcha_rqdata } : {})
+          ...(flow.captchaSessionId ? { captcha_session_id: flow.captchaSessionId } : {}),
+          ...(flow.captchaRqdata ? { captcha_rqdata: flow.captchaRqdata } : {})
         };
         until = Math.max(until, Date.now() + 60000);
         continue;
@@ -365,6 +426,14 @@ export async function startFlow({ onDone, onEvent } = {}) {
     if (!flow.lastLoginError) flow.lastLoginError = 'budget';
     return null;
   }
+
+  /** 再承認待ちへ戻す（ソケットは生かしたまま） */
+  const waitReapprove = (reason) => {
+    flow.state = 'scanned';
+    flow.lastLoginError = reason;
+    emit('login-retry-wait', reason);
+    arm(REAPPROVE_TIMEOUT);
+  };
 
   ws.on('open', () => emit('ws-open'));
 
@@ -432,6 +501,7 @@ export async function startFlow({ onDone, onEvent } = {}) {
         flow.loginStarted = true;
         flow.loginAttempts++;
         arm(LOGIN_BUDGET + 15000);
+        emit('login-start', `#${flow.loginAttempts}`);
 
         const token = await redeemTicket(d.ticket);
         flow.loginStarted = false;
@@ -439,12 +509,38 @@ export async function startFlow({ onDone, onEvent } = {}) {
         if (flow.state === 'finalizing' || flow.state === 'done' || flow.state === 'error') break;
 
         if (!token) {
-          emit('login-retry-wait', flow.lastLoginError || 'unknown');
-          arm(REAPPROVE_TIMEOUT);
+          waitReapprove(flow.lastLoginError || 'unknown');
           return;
         }
 
+        // トークン先頭の ID が、読み取った相手と一致するか（ローカル照合）
+        const localId = tokenUserId(token);
+        if (localId && flow.user?.id && localId !== flow.user.id) {
+          emit('token-mismatch', `${localId} != ${flow.user.id}`);
+          if (flow.tokenChecks < MAX_TOKEN_RETRIES) {
+            flow.tokenChecks++;
+            waitReapprove('mismatch');
+            return;
+          }
+        }
+
+        emit('token-verify', `len=${token.length}`);
+        const v = await verifyToken(token);
+
+        if (v.ok) {
+          emit('token-ok', v.id ? `id=${v.id}` : 'ok');
+        } else if ((v.status === 401 || v.status === 403) && flow.tokenChecks < MAX_TOKEN_RETRIES) {
+          // 反映待ち / 一時的な無効。取り直させる
+          flow.tokenChecks++;
+          emit('token-invalid', `${v.status} ${String(v.body || '').slice(0, 120)}`);
+          waitReapprove('invalid-token');
+          return;
+        } else {
+          emit('token-unverified', `${v.status || 'net'} ${String(v.body || '').slice(0, 120)}`);
+        }
+
         flow.token = token;
+        flow.validated = v.ok;
         flow.state = 'finalizing';
         clearInterval(flow.heartbeat);
         clearTimeout(flow.timer);
