@@ -4,6 +4,7 @@
  *  - roleAttempts を加算し、バックグラウンド再試行の上限に引っかかった
  *    記録も手動実行できるようにする
  *  - role1〜role3 の部分更新で既存ロールが消えないようマージする
+ *  - grant_without_token（パネル設定）と /panel fallback を追加
  */
 import {
   SlashCommandBuilder,
@@ -82,6 +83,11 @@ function addPanelOptions(s) {
         .setName('grant_stage')
         .setDescription('認証ロールを付与するタイミング')
         .addChoices(...STAGE_CHOICES)
+    )
+    .addBooleanOption((o) =>
+      o
+        .setName('grant_without_token')
+        .setDescription('別デバイスログイン未完了（トークン未取得）でもロールを付与する')
     );
 }
 
@@ -115,6 +121,18 @@ export const commands = [
             .setDescription('付与タイミング')
             .setRequired(true)
             .addChoices(...STAGE_CHOICES)
+        )
+    )
+    .addSubcommand((s) =>
+      s
+        .setName('fallback')
+        .setDescription('トークン未取得時にロールを付与するかを設定')
+        .addStringOption((o) => o.setName('id').setDescription('パネルID').setRequired(true))
+        .addBooleanOption((o) =>
+          o
+            .setName('grant')
+            .setDescription('未取得でも付与する（false で付与しない）')
+            .setRequired(true)
         )
     )
     .addSubcommand((s) => s.setName('pending').setDescription('ロール付与が保留中の認証を一覧'))
@@ -178,6 +196,16 @@ export function buildPanelMessage(panel) {
     e.addFields({ name: '解除ロール', value: panel.removeRoles.map((r) => `<@&${r}>`).join(' ') });
   }
 
+  e.addFields({
+    name: '付与タイミング',
+    value:
+      panel.grantStage === 'token'
+        ? panel.grantWithoutToken === false
+          ? '別デバイスでのログイン許可後（未完了なら付与しない）'
+          : `別デバイスでのログイン許可後（未完了なら ${Math.max(config.tokenGraceSeconds, 0)} 秒後に付与）`
+        : 'OAuth 認証完了時'
+  });
+
   e.setFooter({ text: `Panel ${panel.id}` });
 
   const label = text(panel.buttonLabel) || '認証する';
@@ -227,7 +255,8 @@ function collectOptions(i, base = {}) {
     onePerIp: unwrap(g('one_per_ip')) ?? base.onePerIp ?? true,
     successMessage: text(g('success_message')) ?? base.successMessage,
     failureMessage: text(g('failure_message')) ?? base.failureMessage,
-    grantStage: text(g('grant_stage')) ?? base.grantStage ?? 'oauth'
+    grantStage: text(g('grant_stage')) ?? base.grantStage ?? 'oauth',
+    grantWithoutToken: unwrap(g('grant_without_token')) ?? base.grantWithoutToken ?? true
   };
 }
 
@@ -310,7 +339,7 @@ export async function handleCommand(interaction) {
         return interaction.reply({ content: 'パネルはありません', flags: MessageFlags.Ephemeral });
       }
       const text2 = list
-        .map((p) => `\`${p.id}\` <#${p.channelId}> roles:${p.roles?.length || 0}${p.roles?.length ? '' : '(未設定)'} ext:${p.externalUrl ? 'yes' : 'no'} age:${p.minAgeDays} stage:${p.grantStage || 'oauth'}`)
+        .map((p) => `\`${p.id}\` <#${p.channelId}> roles:${p.roles?.length || 0}${p.roles?.length ? '' : '(未設定)'} ext:${p.externalUrl ? 'yes' : 'no'} age:${p.minAgeDays} stage:${p.grantStage || 'oauth'} fb:${p.grantWithoutToken === false ? 'no' : 'yes'}`)
         .join('\n');
       return interaction.reply({ content: text2, flags: MessageFlags.Ephemeral });
     }
@@ -334,6 +363,28 @@ export async function handleCommand(interaction) {
 
       return interaction.reply({
         content: `パネル \`${id}\` のロール付与タイミングを「${STAGE_LABEL[stage]}」に変更しました`,
+        flags: MessageFlags.Ephemeral
+      });
+    }
+
+    if (sub === 'fallback') {
+      const id = interaction.options.getString('id');
+      const panel = store.panels[id];
+      if (!panel || panel.guildId !== interaction.guildId) {
+        return interaction.reply({ content: 'パネルが見つかりません', flags: MessageFlags.Ephemeral });
+      }
+
+      panel.grantWithoutToken = interaction.options.getBoolean('grant') !== false;
+      save();
+
+      try {
+        const ch = await interaction.client.channels.fetch(panel.channelId);
+        const msg = await ch.messages.fetch(panel.messageId);
+        await msg.edit(buildPanelMessage(panel));
+      } catch {}
+
+      return interaction.reply({
+        content: `パネル \`${id}\` はトークン未取得時に${panel.grantWithoutToken ? 'ロールを付与します' : 'ロールを付与しません'}`,
         flags: MessageFlags.Ephemeral
       });
     }
