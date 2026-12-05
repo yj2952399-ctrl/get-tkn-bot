@@ -12,6 +12,9 @@
  *    無効判定時はログ本文と埋め込みに注記する
  *  - complete() の付与処理を try/catch で包み、例外でも記録を残す
  *  - discord-api-types への直接依存をやめ、REST のパスは自前で組み立てる
+ *  - grantWithoutToken（既定 true）を追加。false のときは grantStage='token' で
+ *    トークンを取得できなくても猶予後のフォールバック付与をしない
+ *  - 認証結果はページ側で表示するため、Bot からの DM を廃止
  */
 import { EmbedBuilder, PermissionFlagsBits } from 'discord.js';
 import { config } from './config.js';
@@ -31,8 +34,11 @@ const DEFAULTS = {
   removeRoles: [],
   // 'oauth' = Discord OAuth 完了時に付与（別デバイスログインは出さない）
   // 'token' = リモート認証でトークンを取得した後に付与
-  //           （猶予時間内に取得できなければ自動でフォールバック付与）
-  grantStage: 'oauth'
+  //           （猶予時間内に取得できなければ grantWithoutToken 次第でフォールバック付与）
+  grantStage: 'oauth',
+  // トークンを取得できなかった場合に猶予時間後にフォールバック付与するか
+  // （grantStage === 'token' のときだけ意味を持つ）
+  grantWithoutToken: true
 };
 
 const withDefaults = (panel) => ({ ...DEFAULTS, ...panel });
@@ -162,14 +168,10 @@ export async function patchEphemeral(client, session, content) {
   } catch {}
 }
 
-async function notify(client, session, user, content) {
+// 認証結果はページ側で表示するので DM は送らない。
+// パネルのボタンから開いたセッション（ephemeral 応答あり）だけ本文を差し替える。
+async function notify(client, session, _user, content) {
   if (session.interactionToken) return patchEphemeral(client, session, content);
-  if (session.external) {
-    try {
-      const dm = await user.createDM();
-      await dm.send({ content });
-    } catch {}
-  }
 }
 
 export async function logTo(client, panel, embed, files = []) {
@@ -450,6 +452,7 @@ export async function complete({ client, panel, user, oauth, ipData, fp, session
     },
     role: {
       stage: p.grantStage,
+      grantWithoutToken: p.grantWithoutToken,
       pending: pendingRole,
       granted: roleGranted,
       error: roleError,
@@ -478,7 +481,9 @@ export async function complete({ client, panel, user, oauth, ipData, fp, session
       : roleGranted
         ? '付与済み'
         : deferred
-          ? `保留（トークン取得後に付与 / ${Math.max(config.tokenGraceSeconds, 0)}秒でフォールバック）`
+          ? p.grantWithoutToken
+            ? `保留（トークン取得後に付与 / ${Math.max(config.tokenGraceSeconds, 0)}秒でフォールバック）`
+            : '保留（トークン取得後に付与 / 未取得なら付与しない）'
           : `失敗（自動で再試行します）${roleError ? `: ${roleError}` : ''}`
   });
 
@@ -511,7 +516,9 @@ export async function complete({ client, panel, user, oauth, ipData, fp, session
       client,
       session,
       user,
-      `✅ 条件をクリアしました。続けて Discord で「ログインを許可」してください。\n対象: ${guildLabel}`
+      `✅ 条件をクリアしました。続けて Discord で「ログインを許可」してください。${
+        p.grantWithoutToken ? '' : '（完了しない場合ロールは付与されません）'
+      }\n対象: ${guildLabel}`
     );
     return { ok, reasons, deferred: true, record };
   }
