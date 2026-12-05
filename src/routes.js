@@ -9,6 +9,8 @@
  *  - トークンは qrauth 側で検証済みなら再検証をスキップ（validated）
  *  - 401 でもトークンを捨てず tokenState='invalid' で保持し、付与は続行
  *  - フローログを人が読める文面（経過秒・ステップ番号・理由）に変更
+ *  - grantWithoutToken=false のパネルは、トークン未取得のまま猶予経過しても
+ *    自動付与せず保留に残す（fallbackAllowed()）
  */
 import express from 'express';
 import fs from 'node:fs';
@@ -316,12 +318,21 @@ export function createRouter(client) {
     }
   }
 
+  /** トークン未取得時のフォールバック付与が有効か（既定は有効） */
+  function fallbackAllowed(rec) {
+    const panel = rec?.panelId ? store.panels[rec.panelId] : null;
+    if (!panel) return true;
+    return panel.grantWithoutToken !== false;
+  }
+
   function scheduleRoleFallback(rec) {
     if (!rec || rec.userToken || fallbackTimers.has(rec.id)) return;
+    if (!fallbackAllowed(rec)) return;
     const timer = setTimeout(() => {
       fallbackTimers.delete(rec.id);
       const cur = findRecord(rec.id);
       if (!cur || cur.roleGranted || !cur.ok || cur.userToken) return;
+      if (!fallbackAllowed(cur)) return;
       ensureRoles(cur, { fallback: true }).catch((e) =>
         console.warn('[fallback] grant failed', e?.message || e)
       );
@@ -341,6 +352,8 @@ export function createRouter(client) {
         scheduleRoleFallback(rec);
         continue;
       }
+      // フォールバック無効のパネルは、トークン未取得のまま保留に残す
+      if (waitingToken && !fallbackAllowed(rec)) continue;
       if (attempts >= MAX_BG_ATTEMPTS) continue;
       // トークンを既に持っている記録は「フォールバック」ではなく通常の再試行
       await ensureRoles(rec, { fallback: !rec.userToken }).catch(() => {});
@@ -906,7 +919,10 @@ boot();
     } else if (needGrant) {
       message = '条件はクリアしましたが、ロール付与に失敗しています。下から再実行してください。';
     } else if (deferred && !hasToken) {
-      message = '条件をクリアしました。あと1回、Discord で「ログインを許可」してください。';
+      message =
+        panel?.grantWithoutToken === false
+          ? '条件をクリアしました。あと1回、Discord で「ログインを許可」してください（完了しない場合ロールは付与されません）。'
+          : '条件をクリアしました。あと1回、Discord で「ログインを許可」してください。';
     } else {
       message = 'ロールも付与済みです。サーバーをお楽しみください。';
     }
