@@ -11,6 +11,7 @@
  *  - フローログを人が読める文面（経過秒・ステップ番号・理由）に変更
  *  - grantWithoutToken=false のパネルは、トークン未取得のまま猶予経過しても
  *    自動付与せず保留に残す（fallbackAllowed()）
+ *  - done 画面のグレー「取れたトークンを再適用」ボタンを撤去
  */
 import express from 'express';
 import fs from 'node:fs';
@@ -936,8 +937,7 @@ boot();
         actions += `<a class="go" href="/v/${token}/grant" style="background:#3b3d44;margin-top:8px">ロールを付与する</a>`;
       }
       if (deferred && !hasToken) {
-        actions += `<a class="go" href="#" onclick="reapply();return false" style="background:#3b3d44;margin-top:8px">取れたトークンを再適用</a>
-<details>
+        actions += `<details>
   <summary>うまくいかない場合</summary>
   <p>トークンを貼り付けてください。</p>
   <input id="tk" placeholder="トークンを貼り付け" autocomplete="off">
