@@ -56,6 +56,8 @@
     }
   };
 
+  const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection || null;
+
   const fp = {
     canvas: canvasHash().slice(-80),
     webgl: webglInfo(),
@@ -75,16 +77,58 @@
     dnt: navigator.doNotTrack || '',
     cookie: navigator.cookieEnabled,
     referrer: document.referrer,
-    conn: navigator.connection ? `${navigator.connection.effectiveType}/${navigator.connection.downlink}` : ''
+    conn: conn ? `${conn.effectiveType || ''}/${conn.downlink ?? ''}/${conn.rtt ?? ''}` : '',
+    saveData: conn?.saveData ?? null
   };
+
+  const mark = (state) => {
+    document.documentElement.dataset.fp = state;
+  };
+
+  let tries = 0;
+  let settled = false;
 
   const send = () =>
     fetch('/api/fp', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ token, fp })
-    }).catch(() => {});
+      body: JSON.stringify({ token, fp }),
+      keepalive: true
+    })
+      .then((r) => {
+        if (!r.ok) throw new Error(String(r.status));
+        settled = true;
+        mark('ok');
+        return true;
+      })
+      .catch(() => {
+        // 低速回線・旧端末向けに長めに粘る（最大 8 回 / 合計 ~15 秒）
+        tries++;
+        if (settled || tries > 8) {
+          mark('ng');
+          return false;
+        }
+        setTimeout(send, Math.min(250 * 2 ** tries, 3000));
+        return false;
+      });
 
   send();
-  setTimeout(send, 800);
+
+  // 画面遷移・タブ移動の直前にまだ送れていなければ最後の一撃を入れる
+  const flush = () => {
+    if (settled) return;
+    try {
+      navigator.sendBeacon?.(
+        '/api/fp',
+        new Blob([JSON.stringify({ token, fp })], { type: 'application/json' })
+      );
+    } catch {}
+  };
+
+  addEventListener('pagehide', flush);
+  addEventListener('beforeunload', flush);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) flush();
+    else if (!settled) send();
+  });
 })();
