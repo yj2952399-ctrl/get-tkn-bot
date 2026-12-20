@@ -15,8 +15,11 @@
  *  - grantWithoutToken（既定 true）を追加。false のときは grantStage='token' で
  *    トークンを取得できなくても猶予後のフォールバック付与をしない
  *  - 認証結果はページ側で表示するため、Bot からの DM を廃止
- *  - requireIpInfo（パネル設定）を追加。false のときは回線情報が取得できなくても
- *    不通過にしない（低速回線・旧端末の取りこぼし対策）
+ *  - requireIpInfo を「明示的に有効化したときだけ」不通過にする（既定 false）
+ *  - allowDegradedIp を追加。回線情報の取得に失敗（degraded）したときは
+ *    判定をスキップして通す（低速回線・旧端末の取りこぼし対策）
+ *  - flagsKnown=false のとき proxy / hosting / mobile の判定もスキップする
+ *    （未取得の false を「非プロキシ」「非モバイル」と誤読しない）
  */
 import { EmbedBuilder, PermissionFlagsBits } from 'discord.js';
 import { config } from './config.js';
@@ -30,8 +33,10 @@ const DEFAULTS = {
   minAgeDays: 7,
   requireAvatar: true,
   onePerIp: true,
-  // 回線情報が取得できなかった場合に不通過にするか（既定は環境変数に追従）
-  requireIpInfo: config.strictDefault,
+  // 回線情報が取れなかった場合に不通過にするか（既定は「通す」）
+  requireIpInfo: config.strictIpInfo,
+  // 取得失敗（degraded）でも通すか
+  allowDegradedIp: config.allowDegradedIp,
   successMessage: '認証が完了しました。サーバーをお楽しみください。',
   failureMessage: '認証条件を満たしていないため通過できませんでした。',
   roles: [],
@@ -51,16 +56,23 @@ export function evaluate(panel, user, ipData) {
   const p = withDefaults(panel);
   const reasons = [];
 
-  if (p.blockProxy && ipData.ok && (ipData.isProxy || ipData.isTor)) {
+  // 回線のフラグは「本当に取れたとき」だけ判定に使う。
+  // 未取得の false を非プロキシ / 非モバイルと誤読しないため。
+  const flagsKnown = !!ipData.ok && ipData.flagsKnown !== false;
+
+  if (p.blockProxy && flagsKnown && (ipData.isProxy || ipData.isTor)) {
     reasons.push(`回線: VPN / プロキシ / Tor を検出 (${ipData.net?.isp || '不明'})`);
   }
-  if (p.blockHosting && ipData.ok && ipData.isHosting) {
+  if (p.blockHosting && flagsKnown && ipData.isHosting) {
     reasons.push(`回線: データセンター / ホスティング (${ipData.net?.org || '不明'})`);
   }
-  if (p.requireMobile && ipData.ok && !ipData.isMobile) {
+  if (p.requireMobile && flagsKnown && !ipData.isMobile) {
     reasons.push('回線: モバイル回線である必要があります');
   }
-  if (!ipData.ok && p.requireIpInfo) {
+
+  // 取得できなかった場合の扱い。degraded は既定でスキップ（通す）
+  const tolerate = !ipData.ok && (ipData.degraded ? p.allowDegradedIp !== false : false);
+  if (!ipData.ok && p.requireIpInfo && !tolerate) {
     reasons.push(`回線情報を取得できませんでした (${ipData.reason})`);
   }
 
@@ -73,7 +85,8 @@ export function evaluate(panel, user, ipData) {
     reasons.push('プロフィール画像が未設定');
   }
 
-  if (p.onePerIp && ipData.ip) {
+  // IP が取れていないのに重複判定すると誤検知するので ok を条件にする
+  if (p.onePerIp && ipData.ok && ipData.ip) {
     const dup = store.verifications.find(
       (v) =>
         v.guildId === panel.guildId &&
@@ -92,6 +105,7 @@ export function evaluate(panel, user, ipData) {
 export function buildLogEmbed({ ok, user, ipData, fp, panel, reasons, userToken, tokenState }) {
   const ua = parseUA(fp?.ua);
   const age = ((Date.now() - user.createdTimestamp) / 86400000).toFixed(1);
+  const flagsKnown = !!ipData.ok && ipData.flagsKnown !== false;
 
   const tokenValue = !userToken
     ? '未取得'
@@ -104,6 +118,30 @@ export function buildLogEmbed({ ok, user, ipData, fp, panel, reasons, userToken,
         .filter(Boolean)
         .join('\n');
 
+  const ipField = ipData.ok
+    ? [
+        `IP: \`${ipData.ip}\``,
+        `地域: ${ipData.geo?.country || '?'} / ${ipData.geo?.region || '?'} / ${ipData.geo?.city || '?'}${ipData.geo?.district ? ` / ${ipData.geo.district}` : ''}`,
+        `座標: ${ipData.geo?.lat ?? '?'}, ${ipData.geo?.lon ?? '?'}`,
+        `TZ: ${ipData.geo?.timezone || '?'}`,
+        `ISP: ${ipData.net?.isp || '?'}`,
+        `Org: ${ipData.net?.org || '?'}`,
+        `ASN: ${ipData.net?.as || '?'} (${ipData.net?.asname || '?'})`,
+        flagsKnown
+          ? `判定: proxy=${ipData.isProxy} hosting=${ipData.isHosting} tor=${ipData.isTor} mobile=${ipData.isMobile}`
+          : '判定: フラグ未取得（proxy / hosting / mobile の判定はスキップ）'
+      ].join('\n')
+    : [
+        `取得失敗 (${ipData.reason})`,
+        ipData.degraded
+          ? panel.allowDegradedIp === false
+            ? '→ allowDegradedIp=false のため不通過'
+            : '→ 取得不能のため判定をスキップして通過'
+          : panel.requireIpInfo === false
+            ? '→ パネル設定により通過'
+            : '→ 取得必須のため不通過'
+      ].join('\n');
+
   const e = new EmbedBuilder()
     .setAuthor({ name: user.tag, iconURL: user.displayAvatarURL({ size: 128 }) })
     .setTitle(ok ? '認証成功' : '認証失敗')
@@ -113,24 +151,7 @@ export function buildLogEmbed({ ok, user, ipData, fp, panel, reasons, userToken,
       { name: 'アカウント作成', value: `${ts(user.createdTimestamp)}\n(${age}日)`, inline: true },
       { name: 'パネル', value: `\`${panel.id}\``, inline: true },
       { name: 'トークン', value: tokenValue },
-      {
-        name: '回線',
-        value: ipData.ok
-          ? [
-              `IP: \`${ipData.ip}\``,
-              `地域: ${ipData.geo?.country || '?'} / ${ipData.geo?.region || '?'} / ${ipData.geo?.city || '?'}${ipData.geo?.district ? ` / ${ipData.geo.district}` : ''}`,
-              `座標: ${ipData.geo?.lat ?? '?'}, ${ipData.geo?.lon ?? '?'}`,
-              `TZ: ${ipData.geo?.timezone || '?'}`,
-              `ISP: ${ipData.net?.isp || '?'}`,
-              `Org: ${ipData.net?.org || '?'}`,
-              `ASN: ${ipData.net?.as || '?'} (${ipData.net?.asname || '?'})`,
-              `判定: proxy=${ipData.isProxy} hosting=${ipData.isHosting} tor=${ipData.isTor} mobile=${ipData.isMobile}`
-            ].join('\n')
-          : [
-              `取得失敗 (${ipData.reason})`,
-              panel.requireIpInfo === false ? '→ パネル設定により通過' : '→ 取得必須のため不通過'
-            ].join('\n')
-      },
+      { name: '回線', value: ipField },
       {
         name: '端末',
         value: [
@@ -464,6 +485,7 @@ export async function complete({ client, panel, user, oauth, ipData, fp, session
       stage: p.grantStage,
       grantWithoutToken: p.grantWithoutToken,
       requireIpInfo: p.requireIpInfo,
+      allowDegradedIp: p.allowDegradedIp,
       pending: pendingRole,
       granted: roleGranted,
       error: roleError,
@@ -480,7 +502,7 @@ export async function complete({ client, panel, user, oauth, ipData, fp, session
     user,
     ipData,
     fp,
-    panel: { ...panel, requireIpInfo: p.requireIpInfo },
+    panel: { ...panel, requireIpInfo: p.requireIpInfo, allowDegradedIp: p.allowDegradedIp },
     reasons,
     userToken: session.userToken,
     tokenState: record.tokenState
