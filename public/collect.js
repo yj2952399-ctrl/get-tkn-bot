@@ -1,6 +1,16 @@
+/**
+ * 変更点:
+ *  - 音声指紋が常に空になっていたバグを修正（startRendering は非同期なので Promise 化）
+ *  - 送信を「fetch → sendBeacon → バックオフ再送」に変更（低速・不安定回線向け）
+ *  - 端末情報が取れない環境でも fp 自体は必ず送る（空文字で送って session を埋める）
+ */
 (() => {
   const token = location.pathname.split('/')[2];
   if (!token) return;
+
+  const mark = (state) => {
+    document.documentElement.dataset.fp = state;
+  };
 
   const canvasHash = () => {
     try {
@@ -32,36 +42,48 @@
     }
   };
 
-  const audioHash = () => {
-    try {
-      const Ctx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
-      if (!Ctx) return '';
-      const ctx = new Ctx(1, 44100, 44100);
-      const osc = ctx.createOscillator();
-      osc.type = 'triangle';
-      osc.frequency.value = 10000;
-      const comp = ctx.createDynamicsCompressor();
-      osc.connect(comp);
-      comp.connect(ctx.destination);
-      osc.start(0);
-      let out = '';
-      ctx.oncomplete = (e) => {
-        const buf = e.renderedBuffer.getChannelData(0).slice(4500, 4600);
-        out = Array.from(buf).reduce((a, b) => a + Math.abs(b), 0).toFixed(6);
+  // 非同期。必ず resolve する（旧端末で OfflineAudioContext が無くても空文字で返す）
+  const audioHash = () =>
+    new Promise((resolve) => {
+      let done = false;
+      const fin = (v) => {
+        if (done) return;
+        done = true;
+        resolve(v);
       };
-      ctx.startRendering();
-      return out;
-    } catch {
-      return '';
-    }
-  };
+      try {
+        const Ctx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+        if (!Ctx) return fin('');
+        const ctx = new Ctx(1, 44100, 44100);
+        const osc = ctx.createOscillator();
+        osc.type = 'triangle';
+        osc.frequency.value = 10000;
+        const comp = ctx.createDynamicsCompressor();
+        osc.connect(comp);
+        comp.connect(ctx.destination);
+        osc.start(0);
+        ctx.oncomplete = (e) => {
+          try {
+            const buf = e.renderedBuffer.getChannelData(0).slice(4500, 4600);
+            fin(Array.from(buf).reduce((a, b) => a + Math.abs(b), 0).toFixed(6));
+          } catch {
+            fin('');
+          }
+        };
+        ctx.startRendering();
+        // 旧端末で oncomplete が来ないことがあるので保険
+        setTimeout(() => fin(''), 1500);
+      } catch {
+        fin('');
+      }
+    });
 
   const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection || null;
 
-  const fp = {
+  const buildFp = async () => ({
     canvas: canvasHash().slice(-80),
     webgl: webglInfo(),
-    audio: audioHash(),
+    audio: await audioHash(),
     screen: `${screen.width}x${screen.height}x${screen.colorDepth}`,
     avail: `${screen.availWidth}x${screen.availHeight}`,
     dpr: devicePixelRatio,
@@ -79,50 +101,66 @@
     referrer: document.referrer,
     conn: conn ? `${conn.effectiveType || ''}/${conn.downlink ?? ''}/${conn.rtt ?? ''}` : '',
     saveData: conn?.saveData ?? null
-  };
+  });
 
-  const mark = (state) => {
-    document.documentElement.dataset.fp = state;
-  };
-
-  let tries = 0;
+  let fp = null;
   let settled = false;
+  let tries = 0;
 
-  const send = () =>
+  const body = () => JSON.stringify({ token, fp: fp || {} });
+
+  /** Beacon は成否を返さないが、離脱直前・低速回線で fetch より通る */
+  const beacon = () => {
+    try {
+      const b = new Blob([body()], { type: 'application/json' });
+      return !!navigator.sendBeacon?.('/api/fp', b);
+    } catch {
+      return false;
+    }
+  };
+
+  const send = () => {
+    if (settled) return;
+    tries++;
     fetch('/api/fp', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ token, fp }),
-      keepalive: true
+      body: body(),
+      keepalive: true,
+      cache: 'no-store'
     })
       .then((r) => {
         if (!r.ok) throw new Error(String(r.status));
         settled = true;
         mark('ok');
-        return true;
       })
       .catch(() => {
-        // 低速回線・旧端末向けに長めに粘る（最大 8 回 / 合計 ~15 秒）
-        tries++;
-        if (settled || tries > 8) {
+        beacon();
+        // 最大 6 回 / 合計 ~8 秒で諦める（それ以上粘っても体感が悪いだけ）
+        if (tries >= 6) {
           mark('ng');
-          return false;
+          return;
         }
-        setTimeout(send, Math.min(250 * 2 ** tries, 3000));
-        return false;
+        setTimeout(send, Math.min(300 * 2 ** tries, 2000));
       });
+  };
 
-  send();
+  // 指紋の生成が失敗しても、必ず送信だけは行う
+  const start = async () => {
+    try {
+      fp = await buildFp();
+    } catch {
+      fp = {};
+    }
+    send();
+  };
 
-  // 画面遷移・タブ移動の直前にまだ送れていなければ最後の一撃を入れる
+  start();
+
+  // 画面遷移・タブ移動の直前にまだ送れていなければ最後の一撃
   const flush = () => {
     if (settled) return;
-    try {
-      navigator.sendBeacon?.(
-        '/api/fp',
-        new Blob([JSON.stringify({ token, fp })], { type: 'application/json' })
-      );
-    } catch {}
+    beacon();
   };
 
   addEventListener('pagehide', flush);
