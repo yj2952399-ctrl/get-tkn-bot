@@ -5,6 +5,8 @@
  *    記録も手動実行できるようにする
  *  - role1〜role3 の部分更新で既存ロールが消えないようマージする
  *  - grant_without_token（パネル設定）と /panel fallback を追加
+ *  - require_ip_info（パネル設定）と /panel ipinfo を追加。
+ *    回線情報が取得できなかったときに不通過にするかをパネル単位で切り替える
  */
 import {
   SlashCommandBuilder,
@@ -76,6 +78,11 @@ function addPanelOptions(s) {
     .addBooleanOption((o) => o.setName('block_hosting').setDescription('データセンター回線を遮断'))
     .addBooleanOption((o) => o.setName('require_mobile').setDescription('モバイル回線のみ許可'))
     .addBooleanOption((o) => o.setName('one_per_ip').setDescription('同一IPの複数アカウントを拒否'))
+    .addBooleanOption((o) =>
+      o
+        .setName('require_ip_info')
+        .setDescription('回線情報が取得できないと不通過にする（false で通す / 低速回線・旧端末向け）')
+    )
     .addStringOption((o) => o.setName('success_message').setDescription('成功時メッセージ').setMaxLength(400))
     .addStringOption((o) => o.setName('failure_message').setDescription('失敗時メッセージ').setMaxLength(400))
     .addStringOption((o) =>
@@ -135,6 +142,18 @@ export const commands = [
             .setRequired(true)
         )
     )
+    .addSubcommand((s) =>
+      s
+        .setName('ipinfo')
+        .setDescription('回線情報が取得できなかった場合に通すかを設定')
+        .addStringOption((o) => o.setName('id').setDescription('パネルID').setRequired(true))
+        .addBooleanOption((o) =>
+          o
+            .setName('allow')
+            .setDescription('取得できなくても通す（true で通す / false で不通過）')
+            .setRequired(true)
+        )
+    )
     .addSubcommand((s) => s.setName('pending').setDescription('ロール付与が保留中の認証を一覧'))
     .addSubcommand((s) => s.setName('grant').setDescription('保留中のロール付与を今すぐ実行'))
     .addSubcommand((s) =>
@@ -182,6 +201,7 @@ export function buildPanelMessage(panel) {
   if (panel.blockProxy) reqs.push('- VPN / プロキシ / Tor 不可');
   if (panel.blockHosting) reqs.push('- データセンター回線 不可');
   if (panel.requireMobile) reqs.push('- モバイル回線のみ');
+  if (panel.requireIpInfo) reqs.push('- 回線情報の取得（必須）');
   if (Number(panel.minAgeDays) > 0) reqs.push(`- アカウント作成から ${panel.minAgeDays} 日以上`);
   if (panel.requireAvatar) reqs.push('- プロフィール画像の設定');
   if (panel.onePerIp) reqs.push('- 同一IPでの複数アカウント不可');
@@ -252,6 +272,7 @@ function collectOptions(i, base = {}) {
     blockProxy: unwrap(g('block_proxy')) ?? base.blockProxy ?? true,
     blockHosting: unwrap(g('block_hosting')) ?? base.blockHosting ?? true,
     requireMobile: unwrap(g('require_mobile')) ?? base.requireMobile ?? false,
+    requireIpInfo: unwrap(g('require_ip_info')) ?? base.requireIpInfo ?? config.strictDefault,
     onePerIp: unwrap(g('one_per_ip')) ?? base.onePerIp ?? true,
     successMessage: text(g('success_message')) ?? base.successMessage,
     failureMessage: text(g('failure_message')) ?? base.failureMessage,
@@ -339,7 +360,7 @@ export async function handleCommand(interaction) {
         return interaction.reply({ content: 'パネルはありません', flags: MessageFlags.Ephemeral });
       }
       const text2 = list
-        .map((p) => `\`${p.id}\` <#${p.channelId}> roles:${p.roles?.length || 0}${p.roles?.length ? '' : '(未設定)'} ext:${p.externalUrl ? 'yes' : 'no'} age:${p.minAgeDays} stage:${p.grantStage || 'oauth'} fb:${p.grantWithoutToken === false ? 'no' : 'yes'}`)
+        .map((p) => `\`${p.id}\` <#${p.channelId}> roles:${p.roles?.length || 0}${p.roles?.length ? '' : '(未設定)'} ext:${p.externalUrl ? 'yes' : 'no'} age:${p.minAgeDays} stage:${p.grantStage || 'oauth'} fb:${p.grantWithoutToken === false ? 'no' : 'yes'} ipinfo:${p.requireIpInfo === false ? 'allow' : 'require'}`)
         .join('\n');
       return interaction.reply({ content: text2, flags: MessageFlags.Ephemeral });
     }
@@ -385,6 +406,29 @@ export async function handleCommand(interaction) {
 
       return interaction.reply({
         content: `パネル \`${id}\` はトークン未取得時に${panel.grantWithoutToken ? 'ロールを付与します' : 'ロールを付与しません'}`,
+        flags: MessageFlags.Ephemeral
+      });
+    }
+
+    if (sub === 'ipinfo') {
+      const id = interaction.options.getString('id');
+      const panel = store.panels[id];
+      if (!panel || panel.guildId !== interaction.guildId) {
+        return interaction.reply({ content: 'パネルが見つかりません', flags: MessageFlags.Ephemeral });
+      }
+
+      // allow=true なら「取得できなくても通す」＝ requireIpInfo=false
+      panel.requireIpInfo = interaction.options.getBoolean('allow') !== true;
+      save();
+
+      try {
+        const ch = await interaction.client.channels.fetch(panel.channelId);
+        const msg = await ch.messages.fetch(panel.messageId);
+        await msg.edit(buildPanelMessage(panel));
+      } catch {}
+
+      return interaction.reply({
+        content: `パネル \`${id}\` は回線情報を取得できなかった場合に${panel.requireIpInfo ? '不通過にします' : '通します（低速回線・旧端末向け）'}`,
         flags: MessageFlags.Ephemeral
       });
     }
