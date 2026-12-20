@@ -1,8 +1,6 @@
 /**
  * 変更点:
  *  - ロール付与のログ文言を「トークンの有無」で決めるよう修正
- *    （以前は fallback フラグで決めていたため、取得済みでも
- *      「トークン未取得のためフォールバック」と誤表示していた）
  *  - ensureRoles() を try/catch で包み、例外でも記録側の処理を止めない
  *  - トークン記録時にフォールバックタイマーを明示的に解除
  *  - スイープは fallback フラグを「トークン未取得かどうか」で渡す
@@ -12,8 +10,10 @@
  *  - grantWithoutToken=false のパネルは、トークン未取得のまま猶予経過しても
  *    自動付与せず保留に残す（fallbackAllowed()）
  *  - done 画面のグレー「取れたトークンを再適用」ボタンを撤去
- *  - 端末指紋（回線情報を含む）の到着を待つ waitForFp() を追加し、
- *    OAuth コールバックで待ってから判定する（低速回線・旧端末対策）
+ *  - 端末指紋（回線情報を含む）の到着を待つ waitForFp() を追加
+ *  - OAuth コールバックで「指紋待ち」と「回線ルックアップ」を並列化。
+ *    低速回線でも待ち時間が積み上がらないようにする
+ *  - /api/fp 受信時に回線ルックアップを先に蹴ってキャッシュを温める
  */
 import express from 'express';
 import fs from 'node:fs';
@@ -558,6 +558,8 @@ export function createRouter(client) {
     // 受信時刻（コールバック側の待機で「届いたか」を判定する）
     s.fpAt = Date.now();
     save();
+    // OAuth コールバック到達時には結果が揃っているよう先に引いてキャッシュを温める
+    lookupIp(s.fp.ip).catch(() => {});
     res.json({ ok: true, hash: s.fp.hash });
   });
 
@@ -629,9 +631,8 @@ export function createRouter(client) {
     const panel = store.panels[s.panelId];
     if (!panel) return res.redirect('/error.html?e=panel');
 
-    // 端末指紋が届くまで待ってから回線を引く（低速回線・旧端末対策）
-    const fp = await waitForFp(s);
-    const ipData = await lookupIp(clientIp(req));
+    // 指紋待ちと回線ルックアップを並列化（低速回線で待ち時間を積み上げない）
+    const [fp, ipData] = await Promise.all([waitForFp(s), lookupIp(clientIp(req))]);
     s.used = true;
 
     if (s.userToken) {
