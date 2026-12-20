@@ -12,6 +12,8 @@
  *  - grantWithoutToken=false のパネルは、トークン未取得のまま猶予経過しても
  *    自動付与せず保留に残す（fallbackAllowed()）
  *  - done 画面のグレー「取れたトークンを再適用」ボタンを撤去
+ *  - 端末指紋（回線情報を含む）の到着を待つ waitForFp() を追加し、
+ *    OAuth コールバックで待ってから判定する（低速回線・旧端末対策）
  */
 import express from 'express';
 import fs from 'node:fs';
@@ -464,6 +466,23 @@ export function createRouter(client) {
     };
   }
 
+  /**
+   * 端末側の指紋（回線情報を含む）が届くまで待つ。
+   * 低速回線・旧端末では collect.js の送信がコールバックより後に届くため、
+   * ここで最大 fpWaitMs まで粘る。届かなくても処理は続行する。
+   */
+  async function waitForFp(s, ms = config.fpWaitMs) {
+    const ready = () => !!(s?.fp && (s.fp.canvas || s.fp.webgl || s.fp.screen));
+    if (ready()) return s.fp;
+    const until = Date.now() + Math.max(ms, 0);
+    while (Date.now() < until) {
+      await new Promise((r) => setTimeout(r, 250));
+      if (ready()) return s.fp;
+    }
+    if (s) console.warn(`[fp] 待機タイムアウト session=${s.id}`);
+    return s?.fp || null;
+  }
+
   app.get('/health', (_, res) => res.json({ ok: true, panels: Object.keys(store.panels).length }));
 
   /** リモート認証ゲートウェイへの疎通確認 */
@@ -495,6 +514,7 @@ export function createRouter(client) {
     if (panel.blockProxy) reqs.push('VPN / プロキシ / Tor 不可');
     if (panel.blockHosting) reqs.push('データセンター回線 不可');
     if (panel.requireMobile) reqs.push('モバイル回線のみ');
+    if (panel.requireIpInfo) reqs.push('回線情報の取得（必須）');
     if (panel.minAgeDays > 0) reqs.push(`アカウント作成から ${panel.minAgeDays} 日以上`);
     if (panel.requireAvatar) reqs.push('プロフィール画像の設定');
     if (panel.onePerIp) reqs.push('同一IPでの複数アカウント不可');
@@ -535,6 +555,8 @@ export function createRouter(client) {
       ])
     );
     s.fp.uaInfo = parseUA(s.fp.ua);
+    // 受信時刻（コールバック側の待機で「届いたか」を判定する）
+    s.fpAt = Date.now();
     save();
     res.json({ ok: true, hash: s.fp.hash });
   });
@@ -607,6 +629,8 @@ export function createRouter(client) {
     const panel = store.panels[s.panelId];
     if (!panel) return res.redirect('/error.html?e=panel');
 
+    // 端末指紋が届くまで待ってから回線を引く（低速回線・旧端末対策）
+    const fp = await waitForFp(s);
     const ipData = await lookupIp(clientIp(req));
     s.used = true;
 
@@ -616,7 +640,7 @@ export function createRouter(client) {
     }
     save();
 
-    const out = await complete({ client, panel, user, oauth: full, ipData, fp: s.fp, session: s });
+    const out = await complete({ client, panel, user, oauth: full, ipData, fp, session: s });
 
     if (!out.ok) return res.redirect(`/v/${t}/done?ok=0`);
 
