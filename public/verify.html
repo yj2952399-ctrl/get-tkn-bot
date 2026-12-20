@@ -39,7 +39,8 @@ const TOKEN = "{{TOKEN}}";
 const go = document.getElementById('go');
 const wait = document.getElementById('wait');
 
-// 端末情報が送れるまで待つ。送れなくても一定時間で必ず先へ進める。
+// 端末情報が送れたら即進む。送れなくても 4 秒で必ず解放する。
+// 回線情報は取得できなくても判定側でスキップされるので、待たせすぎない。
 let opened = false;
 function ready(ok) {
   if (opened) return;
@@ -55,13 +56,12 @@ const poll = setInterval(() => {
     clearInterval(poll);
     ready(true);
   }
-}, 200);
+}, 150);
 
-// 取りこぼしてもここで解放する（待たせすぎない）
 setTimeout(() => {
   clearInterval(poll);
   ready(document.documentElement.dataset.fp === 'ok');
-}, 12000);
+}, 4000);
 
 go.addEventListener('click', () => {
   const el = document.querySelector('[name="cf-turnstile-response"]');
