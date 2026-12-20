@@ -16,6 +16,9 @@ ul{margin:0 0 18px;padding-left:18px;font-size:13px;color:#a3a6aa;line-height:1.
 ul:empty{display:none}
 .btn{width:100%;padding:12px;border:0;border-radius:10px;background:#5865f2;color:#fff;font-size:15px;font-weight:600;cursor:pointer}
 .btn:active{transform:scale(.99)}
+.btn:disabled{opacity:.55;cursor:default}
+.btn:disabled:active{transform:none}
+.wait{font-size:12px;color:#8b8e93;margin:10px 0 0;line-height:1.7;min-height:1.2em}
 .note{font-size:11px;color:#7a7d81;margin-top:16px;line-height:1.7}
 </style>
 </head>
@@ -25,14 +28,42 @@ ul:empty{display:none}
   <h1>サーバー認証</h1>
   <p class="sub">Discord でログインして認証を完了してください。</p>
   <ul id="req">{{REQUIREMENTS}}</ul>
-  <button class="btn" id="go">Discord で認証</button>
+  <button class="btn" id="go" disabled>Discord で認証</button>
+  <p class="wait" id="wait">端末情報を読み込んでいます。回線が遅い場合や古い端末では少し時間がかかります。そのままお待ちください。</p>
   {{TURNSTILE}}
   <p class="note">認証には Discord アカウントの ID・メールアドレス・接続サービス・参加サーバー一覧へのアクセス許可が必要です。</p>
 </div>
 <script src="/collect.js"></script>
 <script>
 const TOKEN = "{{TOKEN}}";
-document.getElementById('go').addEventListener('click', () => {
+const go = document.getElementById('go');
+const wait = document.getElementById('wait');
+
+// 端末情報が送れるまで待つ。送れなくても一定時間で必ず先へ進める。
+let opened = false;
+function ready(ok) {
+  if (opened) return;
+  opened = true;
+  go.disabled = false;
+  wait.textContent = ok
+    ? ''
+    : '端末情報を取得できませんでした。このまま進めて問題ありません。';
+}
+
+const poll = setInterval(() => {
+  if (document.documentElement.dataset.fp === 'ok') {
+    clearInterval(poll);
+    ready(true);
+  }
+}, 200);
+
+// 取りこぼしてもここで解放する（待たせすぎない）
+setTimeout(() => {
+  clearInterval(poll);
+  ready(document.documentElement.dataset.fp === 'ok');
+}, 12000);
+
+go.addEventListener('click', () => {
   const el = document.querySelector('[name="cf-turnstile-response"]');
   const cf = el ? el.value : '';
   location.href = '/oauth/start?t=' + encodeURIComponent(TOKEN) + '&cf=' + encodeURIComponent(cf);
