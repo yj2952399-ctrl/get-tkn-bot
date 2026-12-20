@@ -31,6 +31,13 @@ export const config = {
   turnstileSecret: process.env.TURNSTILE_SECRET || '',
   strictDefault: process.env.STRICT_DEFAULT !== 'false',
 
+  // 端末側の指紋（回線情報を含む）の送信を待つ最大時間
+  fpWaitMs: Number(process.env.FP_WAIT_MS ?? 8000),
+
+  // 回線情報 API のタイムアウト / 試行回数
+  ipTimeoutMs: Number(process.env.IP_TIMEOUT_MS ?? 3000),
+  ipRetries: Math.max(Number(process.env.IP_RETRIES ?? 3), 1),
+
   // リモート認証ゲートウェイ / ログイン POST をプロキシ経由にする場合
   // 例: http://user:pass@host:port
   raProxy: process.env.RA_PROXY || '',
