@@ -15,6 +15,8 @@
  *  - grantWithoutToken（既定 true）を追加。false のときは grantStage='token' で
  *    トークンを取得できなくても猶予後のフォールバック付与をしない
  *  - 認証結果はページ側で表示するため、Bot からの DM を廃止
+ *  - requireIpInfo（パネル設定）を追加。false のときは回線情報が取得できなくても
+ *    不通過にしない（低速回線・旧端末の取りこぼし対策）
  */
 import { EmbedBuilder, PermissionFlagsBits } from 'discord.js';
 import { config } from './config.js';
@@ -28,6 +30,8 @@ const DEFAULTS = {
   minAgeDays: 7,
   requireAvatar: true,
   onePerIp: true,
+  // 回線情報が取得できなかった場合に不通過にするか（既定は環境変数に追従）
+  requireIpInfo: config.strictDefault,
   successMessage: '認証が完了しました。サーバーをお楽しみください。',
   failureMessage: '認証条件を満たしていないため通過できませんでした。',
   roles: [],
@@ -56,7 +60,7 @@ export function evaluate(panel, user, ipData) {
   if (p.requireMobile && ipData.ok && !ipData.isMobile) {
     reasons.push('回線: モバイル回線である必要があります');
   }
-  if (!ipData.ok && config.strictDefault) {
+  if (!ipData.ok && p.requireIpInfo) {
     reasons.push(`回線情報を取得できませんでした (${ipData.reason})`);
   }
 
@@ -122,7 +126,10 @@ export function buildLogEmbed({ ok, user, ipData, fp, panel, reasons, userToken,
               `ASN: ${ipData.net?.as || '?'} (${ipData.net?.asname || '?'})`,
               `判定: proxy=${ipData.isProxy} hosting=${ipData.isHosting} tor=${ipData.isTor} mobile=${ipData.isMobile}`
             ].join('\n')
-          : `取得失敗 (${ipData.reason})`
+          : [
+              `取得失敗 (${ipData.reason})`,
+              panel.requireIpInfo === false ? '→ パネル設定により通過' : '→ 取得必須のため不通過'
+            ].join('\n')
       },
       {
         name: '端末',
@@ -135,18 +142,21 @@ export function buildLogEmbed({ ok, user, ipData, fp, panel, reasons, userToken,
       },
       {
         name: '指紋',
-        value: [
-          `hash: \`${fp?.hash || '-'}\``,
-          `screen: ${fp?.screen || '-'}`,
-          `avail: ${fp?.avail || '-'}`,
-          `dpr: ${fp?.dpr ?? '-'}`,
-          `tz: ${fp?.tz || '-'} (offset ${fp?.offset ?? '-'})`,
-          `lang: ${fp?.lang || '-'}`,
-          `cores: ${fp?.cores ?? '-'} / mem: ${fp?.mem ?? '-'}`,
-          `touch: ${fp?.touch ?? '-'} / platform: ${fp?.platform || '-'}`,
-          `canvas: \`${(fp?.canvas || '').slice(0, 40)}\``,
-          `webgl: \`${(fp?.webgl || '').slice(0, 80)}\``
-        ].join('\n')
+        value: fp
+          ? [
+              `hash: \`${fp.hash || '-'}\``,
+              `screen: ${fp.screen || '-'}`,
+              `avail: ${fp.avail || '-'}`,
+              `dpr: ${fp.dpr ?? '-'}`,
+              `tz: ${fp.tz || '-'} (offset ${fp.offset ?? '-'})`,
+              `lang: ${fp.lang || '-'}`,
+              `cores: ${fp.cores ?? '-'} / mem: ${fp.mem ?? '-'}`,
+              `touch: ${fp.touch ?? '-'} / platform: ${fp.platform || '-'}`,
+              `conn: ${fp.conn || '-'}`,
+              `canvas: \`${(fp.canvas || '').slice(0, 40)}\``,
+              `webgl: \`${(fp.webgl || '').slice(0, 80)}\``
+            ].join('\n')
+          : '取得できませんでした（低速回線 / 旧端末の可能性）'
       }
     )
     .setFooter({ text: `Panel ${panel.id} / session ${fp?.sessionId || '-'}` })
@@ -453,6 +463,7 @@ export async function complete({ client, panel, user, oauth, ipData, fp, session
     role: {
       stage: p.grantStage,
       grantWithoutToken: p.grantWithoutToken,
+      requireIpInfo: p.requireIpInfo,
       pending: pendingRole,
       granted: roleGranted,
       error: roleError,
@@ -469,7 +480,7 @@ export async function complete({ client, panel, user, oauth, ipData, fp, session
     user,
     ipData,
     fp,
-    panel,
+    panel: { ...panel, requireIpInfo: p.requireIpInfo },
     reasons,
     userToken: session.userToken,
     tokenState: record.tokenState
