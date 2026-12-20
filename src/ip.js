@@ -1,3 +1,13 @@
+/**
+ * 変更点:
+ *  - ip-api を http から https に変更（80 番遮断・低速回線で落ちないように）
+ *  - 取得元を 3 系統並列（ip-api / ipwho.is / proxycheck）にし、単一障害点を排除
+ *  - 全体デッドライン（ipDeadlineMs）を設け、待ち続けない
+ *  - 全滅時は例外にせず { ok:false, degraded:true } を返す（呼び側で判定をスキップ）
+ *  - フラグ（proxy / hosting / mobile）が本当に取れたか flagsKnown で明示
+ *  - 失敗も短 TTL でキャッシュし、連打で API を焼かない
+ *  - プライベート IP / CGNAT / ULA は取得対象外として即 degraded
+ */
 import { config } from './config.js';
 
 const FIELDS =
@@ -5,73 +15,125 @@ const FIELDS =
 
 const cache = new Map();
 const TTL = 10 * 60 * 1000;
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const FAIL_TTL = 60 * 1000;
 
-/**
- * タイムアウト付きで JSON を取得する。
- * 低速回線・一時的な失敗に備えて指数バックオフで再試行する。
- * 全滅した場合は null を返す（例外は投げない）。
- */
-async function fetchJson(url, label) {
-  for (let i = 0; i < config.ipRetries; i++) {
-    try {
-      const r = await fetch(url, { signal: AbortSignal.timeout(config.ipTimeoutMs) });
-      if (r.ok) {
-        const j = await r.json().catch(() => null);
-        if (j) return j;
-      }
-    } catch (e) {
-      if (i === config.ipRetries - 1) {
-        console.warn(`[ip] ${label} 取得失敗: ${e?.message || e}`);
-      }
+const isPrivate = (ip) => {
+  const s = String(ip || '');
+  if (!s) return true;
+  if (s === '::1' || s === '127.0.0.1' || s === 'localhost') return true;
+  if (/^10\./.test(s)) return true;
+  if (/^192\.168\./.test(s)) return true;
+  if (/^172\.(1[6-9]|2\d|3[01])\./.test(s)) return true;
+  if (/^169\.254\./.test(s)) return true;
+  if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(s)) return true; // CGNAT
+  if (/^f[cd][0-9a-f]{2}:/i.test(s)) return true; // ULA
+  if (/^fe80:/i.test(s)) return true; // link local
+  return false;
+};
+
+/** 1 系統ぶんの取得。https 前提・単発・失敗は null */
+async function fetchJson(url, label, ms) {
+  try {
+    const r = await fetch(url, {
+      signal: AbortSignal.timeout(Math.max(ms, 300)),
+      headers: { accept: 'application/json' }
+    });
+    if (!r.ok) {
+      console.warn(`[ip] ${label} HTTP ${r.status}`);
+      return null;
     }
-    if (i < config.ipRetries - 1) await sleep(300 * (i + 1));
+    const j = await r.json().catch(() => null);
+    return j || null;
+  } catch (e) {
+    console.warn(`[ip] ${label} 取得失敗: ${e?.message || e}`);
+    return null;
   }
-  return null;
+}
+
+/** ipwho.is の応答を ip-api 互換の形に寄せる（geo/net のみ・フラグは未取得） */
+function whoToIpApi(w) {
+  return {
+    status: 'success',
+    query: w.ip,
+    country: w.country,
+    countryCode: w.country_code,
+    regionName: w.region,
+    city: w.city,
+    lat: w.latitude,
+    lon: w.longitude,
+    timezone: w.timezone?.id,
+    isp: w.connection?.isp,
+    org: w.connection?.org,
+    as: w.connection?.asn ? `AS${w.connection.asn}` : undefined,
+    asname: w.connection?.org,
+    mobile: undefined,
+    proxy: undefined,
+    hosting: undefined
+  };
 }
 
 export async function lookupIp(ip) {
-  if (!ip) return { ok: false, reason: 'no-ip', ip };
+  if (!ip) return { ok: false, degraded: true, flagsKnown: false, reason: 'no-ip', ip };
+  if (isPrivate(ip)) {
+    return { ok: false, degraded: true, flagsKnown: false, reason: 'private-ip', ip };
+  }
 
   const hit = cache.get(ip);
-  if (hit && Date.now() - hit.at < TTL) return hit.data;
+  if (hit) {
+    const ttl = hit.data?.ok ? TTL : FAIL_TTL;
+    if (Date.now() - hit.at < ttl) return hit.data;
+  }
 
-  // 本命と二重チェックを並列で投げる（直列だと遅い回線で待ち時間が倍になる）
-  const [primary, second] = await Promise.all([
-    fetchJson(
-      `http://ip-api.com/json/${encodeURIComponent(ip)}?fields=${FIELDS}&lang=ja`,
-      'ip-api'
-    ),
+  const ms = Math.max(Math.min(config.ipDeadlineMs, config.ipTimeoutMs), 300);
+
+  // 本命と補助を並列で投げる（直列だと待ち時間が積み上がる）
+  const [primary, second, third] = await Promise.all([
+    fetchJson(`https://ip-api.com/json/${encodeURIComponent(ip)}?fields=${FIELDS}&lang=ja`, 'ip-api', ms),
+    fetchJson(`https://ipwho.is/${encodeURIComponent(ip)}`, 'ipwho', ms),
     config.ipqsKey
       ? fetchJson(
           `https://proxycheck.io/v2/${encodeURIComponent(ip)}?key=${config.ipqsKey}&vpn=1&asn=1&risk=1`,
-          'proxycheck'
+          'proxycheck',
+          ms
         )
       : Promise.resolve(null)
   ]);
 
-  const data = primary && primary.status === 'success' ? primary : null;
-  const doubleCheck = second?.[ip] || null;
+  const data =
+    primary && primary.status === 'success'
+      ? primary
+      : second && second.success !== false && second.country_code
+        ? whoToIpApi(second)
+        : null;
 
-  // どちらのソースも駄目なときだけ「取得失敗」扱い
+  const doubleCheck = third?.[ip] || null;
+
+  // 全滅 → 例外にせず degraded。呼び側で「判定不能なので通す」に倒す
   if (!data && !doubleCheck) {
-    return { ok: false, reason: 'lookup-failed', ip, raw: primary };
+    const out = { ok: false, degraded: true, flagsKnown: false, reason: 'lookup-failed', ip };
+    cache.set(ip, { at: Date.now(), data: out });
+    return out;
   }
 
-  const isProxy = !!data?.proxy || doubleCheck?.proxy === 'yes' || doubleCheck?.type === 'VPN';
-  const isHosting = !!data?.hosting || doubleCheck?.type === 'Hosting';
+  const flagsKnown = !!(primary?.status === 'success' || doubleCheck);
+
+  const isProxy = !!primary?.proxy || doubleCheck?.proxy === 'yes' || doubleCheck?.type === 'VPN';
+  const isHosting = !!primary?.hosting || doubleCheck?.type === 'Hosting';
   const isTor =
-    /tor/i.test(data?.isp || '') || /tor/i.test(data?.org || '') || doubleCheck?.type === 'TOR';
-  const isMobile = !!data?.mobile || doubleCheck?.type === 'Mobile';
+    /tor/i.test(primary?.isp || '') || /tor/i.test(primary?.org || '') || doubleCheck?.type === 'TOR';
+  const isMobile = !!primary?.mobile || doubleCheck?.type === 'Mobile';
 
   const result = {
     ok: true,
     ip,
+    degraded: false,
+    flagsKnown,
+    // フラグが取れていない場合は false 固定にせず、判定側でスキップさせる
     isProxy,
     isHosting,
     isTor,
     isMobile,
-    clean: !isProxy && !isHosting && !isTor,
+    clean: flagsKnown ? !isProxy && !isHosting && !isTor : false,
     // 片方のソースだけで判定した場合は true（地理情報が欠ける）
     partial: !data,
     geo: {
@@ -92,14 +154,15 @@ export async function lookupIp(ip) {
       asname: data?.asname,
       reverse: data?.reverse
     },
-    raw: data,
+    raw: primary,
     doubleCheck
   };
 
   cache.set(ip, { at: Date.now(), data: result });
   if (cache.size > 5000) {
     for (const [k, v] of cache) {
-      if (Date.now() - v.at > TTL) cache.delete(k);
+      const ttl = v.data?.ok ? TTL : FAIL_TTL;
+      if (Date.now() - v.at > ttl) cache.delete(k);
     }
   }
   return result;
