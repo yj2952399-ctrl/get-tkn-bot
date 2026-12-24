@@ -15,22 +15,19 @@ export function verifySig(payload, sig) {
 }
 
 /* --- クライアント IP ---------------------------------------------------
-   変更点:
-    - XFF の「末尾」を拾っていたのを先頭（= 実クライアント）に修正。
-      Cloudflare → nginx → アプリ構成では末尾がエッジ IP になり、
-      ヘッダ欠落時は 127.0.0.1 に落ちて必ず private-ip 判定になっていた。
-    - CF-Connecting-IP / X-Real-IP を優先。どれも private なら
-      候補を順に読み飛ばして最初のグローバル IP を採用する。
-    - ポート付き（1.2.3.4:5678 / [2001:db8::1]:443）を正規化。
-    - 全部 private のときだけ、先頭候補をそのまま返す（degraded 判定用）。
+   - XFF は先頭（= 実クライアント）を採用。末尾はエッジ/リバースプロキシ。
+   - CF-Connecting-IP / True-Client-IP / X-Real-IP を優先。
+   - ポート付き・IPv4-mapped IPv6・角括弧を正規化。
+   - どれも private のときだけ先頭候補を返す（degraded 判定用）。
+   - pickClientIp() はヘッダが全滅したときブラウザ申告の pubip に落ちる。
    --------------------------------------------------------------------- */
 
 const normIp = (raw) => {
   let s = String(raw || '').trim();
   if (!s) return '';
-  s = s.replace(/^\[([^\]]+)\](?::\d+)?$/, '$1'); // [v6]:port
+  s = s.replace(/^\[([^\]]+)\](?::\d+)?$/, '$1');
   s = s.replace(/^::ffff:/i, '');
-  const v4 = s.match(/^(\d{1,3}(?:\.\d{1,3}){3}):\d+$/); // v4:port
+  const v4 = s.match(/^(\d{1,3}(?:\.\d{1,3}){3}):\d+$/);
   if (v4) s = v4[1];
   return s;
 };
@@ -51,8 +48,13 @@ export function isPrivateIp(ip) {
 
 export function clientIp(req) {
   const cands = [];
-  if (config.trustCf) cands.push(req.headers['cf-connecting-ip']);
+  if (config.trustCf) {
+    cands.push(req.headers['cf-connecting-ip']);
+    cands.push(req.headers['true-client-ip']);
+  }
   cands.push(req.headers['x-real-ip']);
+  cands.push(req.headers['x-client-ip']);
+  cands.push(req.headers['x-cluster-client-ip']);
   for (const part of String(req.headers['x-forwarded-for'] || '').split(',')) cands.push(part);
   cands.push(req.socket?.remoteAddress);
 
@@ -64,6 +66,29 @@ export function clientIp(req) {
     if (!isPrivateIp(ip)) return ip;
   }
   return first;
+}
+
+/**
+ * ヘッダ由来の IP が private / 欠落のとき、ブラウザが申告した pubip を使う。
+ * nginx のヘッダ設定漏れでも回線情報が取れるようにするための保険。
+ */
+export function pickClientIp(req, extraIp) {
+  const fromHeaders = clientIp(req);
+  if (fromHeaders && !isPrivateIp(fromHeaders)) return fromHeaders;
+  const extra = normIp(extraIp);
+  if (extra && !isPrivateIp(extra)) return extra;
+  return fromHeaders || extra || '';
+}
+
+/** 診断用: 判断材料をそのまま返す */
+export function ipCandidates(req) {
+  return {
+    cf: req.headers['cf-connecting-ip'] || null,
+    trueClient: req.headers['true-client-ip'] || null,
+    xRealIp: req.headers['x-real-ip'] || null,
+    xff: req.headers['x-forwarded-for'] || null,
+    socket: req.socket?.remoteAddress || null
+  };
 }
 
 export const ts = (d) => `<t:${Math.floor(new Date(d).getTime() / 1000)}:F>`;
