@@ -1,14 +1,17 @@
 /**
- * 変更点:
- *  - ip-api を http から https に変更（80 番遮断・低速回線で落ちないように）
- *  - 取得元を 3 系統並列（ip-api / ipwho.is / proxycheck）にし、単一障害点を排除
- *  - 全体デッドライン（ipDeadlineMs）を設け、待ち続けない
- *  - 全滅時は例外にせず { ok:false, degraded:true } を返す（呼び側で判定をスキップ）
- *  - フラグ（proxy / hosting / mobile）が本当に取れたか flagsKnown で明示
- *  - 失敗も短 TTL でキャッシュし、連打で API を焼かない
- *  - プライベート IP / CGNAT / ULA は取得対象外として即 degraded
+ * 回線情報の取得。
+ *  - ip-api の無料枠は HTTPS 非対応（403 "SSL unavailable"）なので http で叩く。
+ *    ここが https だったため本命が常に失敗し、実質 1 系統しか生きていなかった。
+ *  - 取得元は 3 系統を並列で投げ、優先順（ip-api → ipwho → ipapi.co）で採用。
+ *  - 全体デッドライン（ipDeadlineMs）を設け、待ち続けない。
+ *  - 全滅時は例外にせず { ok:false, degraded:true } を返す（呼び側で判定をスキップ）。
+ *  - フラグ（proxy / hosting / mobile）が本当に取れたか flagsKnown で明示。
+ *  - CGNAT は reason='cgnat' で区別する（モバイル回線では正常値なので
+ *    「private-ip」と一括りにすると必ず落ちる）。
+ *  - 失敗も短 TTL でキャッシュし、連打で API を焼かない。
  */
 import { config } from './config.js';
+import { isPrivateIp } from './util.js';
 
 const FIELDS =
   'status,message,query,country,countryCode,regionName,city,district,zip,lat,lon,timezone,isp,org,as,asname,reverse,mobile,proxy,hosting';
@@ -17,26 +20,13 @@ const cache = new Map();
 const TTL = 10 * 60 * 1000;
 const FAIL_TTL = 60 * 1000;
 
-const isPrivate = (ip) => {
-  const s = String(ip || '');
-  if (!s) return true;
-  if (s === '::1' || s === '127.0.0.1' || s === 'localhost') return true;
-  if (/^10\./.test(s)) return true;
-  if (/^192\.168\./.test(s)) return true;
-  if (/^172\.(1[6-9]|2\d|3[01])\./.test(s)) return true;
-  if (/^169\.254\./.test(s)) return true;
-  if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(s)) return true; // CGNAT
-  if (/^f[cd][0-9a-f]{2}:/i.test(s)) return true; // ULA
-  if (/^fe80:/i.test(s)) return true; // link local
-  return false;
-};
+const isCgnat = (ip) => /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(String(ip || ''));
 
-/** 1 系統ぶんの取得。https 前提・単発・失敗は null */
 async function fetchJson(url, label, ms) {
   try {
     const r = await fetch(url, {
       signal: AbortSignal.timeout(Math.max(ms, 300)),
-      headers: { accept: 'application/json' }
+      headers: { accept: 'application/json', 'user-agent': 'discord-verify/1.0' }
     });
     if (!r.ok) {
       console.warn(`[ip] ${label} HTTP ${r.status}`);
@@ -50,31 +40,82 @@ async function fetchJson(url, label, ms) {
   }
 }
 
-/** ipwho.is の応答を ip-api 互換の形に寄せる（geo/net のみ・フラグは未取得） */
-function whoToIpApi(w) {
+const torLike = (s) => /tor/i.test(String(s || ''));
+
+/** ip-api の応答 → 共通形 */
+function fromIpApi(j) {
+  if (!j || j.status !== 'success') return null;
   return {
-    status: 'success',
-    query: w.ip,
-    country: w.country,
-    countryCode: w.country_code,
-    regionName: w.region,
-    city: w.city,
-    lat: w.latitude,
-    lon: w.longitude,
-    timezone: w.timezone?.id,
-    isp: w.connection?.isp,
-    org: w.connection?.org,
-    as: w.connection?.asn ? `AS${w.connection.asn}` : undefined,
-    asname: w.connection?.org,
-    mobile: undefined,
-    proxy: undefined,
-    hosting: undefined
+    geo: {
+      country: j.country,
+      countryCode: j.countryCode,
+      region: j.regionName,
+      city: j.city,
+      district: j.district,
+      zip: j.zip,
+      lat: j.lat,
+      lon: j.lon,
+      timezone: j.timezone
+    },
+    net: { isp: j.isp, org: j.org, as: j.as, asname: j.asname, reverse: j.reverse },
+    flags: {
+      proxy: !!j.proxy || torLike(j.isp) || torLike(j.org),
+      hosting: !!j.hosting,
+      mobile: !!j.mobile,
+      tor: torLike(j.isp) || torLike(j.org)
+    }
+  };
+}
+
+/** ipwho.is → 共通形（フラグは未提供） */
+function fromWho(w) {
+  if (!w || w.success === false || !w.country_code) return null;
+  return {
+    geo: {
+      country: w.country,
+      countryCode: w.country_code,
+      region: w.region,
+      city: w.city,
+      lat: w.latitude,
+      lon: w.longitude,
+      timezone: w.timezone?.id
+    },
+    net: {
+      isp: w.connection?.isp,
+      org: w.connection?.org,
+      as: w.connection?.asn ? `AS${w.connection.asn}` : undefined,
+      asname: w.connection?.org
+    },
+    flags: null
+  };
+}
+
+/** ipapi.co → 共通形（フラグは未提供） */
+function fromCo(c) {
+  if (!c || c.error || !c.country_code) return null;
+  return {
+    geo: {
+      country: c.country_name,
+      countryCode: c.country_code,
+      region: c.region,
+      city: c.city,
+      zip: c.postal,
+      lat: c.latitude,
+      lon: c.longitude,
+      timezone: c.timezone
+    },
+    net: { isp: c.org, org: c.org, as: c.asn ? `AS${c.asn}` : undefined },
+    flags: null
   };
 }
 
 export async function lookupIp(ip) {
   if (!ip) return { ok: false, degraded: true, flagsKnown: false, reason: 'no-ip', ip };
-  if (isPrivate(ip)) {
+
+  const priv = isPrivateIp(ip);
+  const cgnat = isCgnat(ip);
+  // CGNAT は引けることがあるので試す。ループバック / RFC1918 / ULA は即断。
+  if (priv && !cgnat) {
     return { ok: false, degraded: true, flagsKnown: false, reason: 'private-ip', ip };
   }
 
@@ -86,10 +127,15 @@ export async function lookupIp(ip) {
 
   const ms = Math.max(Math.min(config.ipDeadlineMs, config.ipTimeoutMs), 300);
 
-  // 本命と補助を並列で投げる（直列だと待ち時間が積み上がる）
-  const [primary, second, third] = await Promise.all([
-    fetchJson(`https://ip-api.com/json/${encodeURIComponent(ip)}?fields=${FIELDS}&lang=ja`, 'ip-api', ms),
+  // 並列。直列だと待ち時間が積み上がる。
+  const [primary, second, third, pc] = await Promise.all([
+    fetchJson(
+      `http://ip-api.com/json/${encodeURIComponent(ip)}?fields=${FIELDS}&lang=ja`,
+      'ip-api',
+      ms
+    ),
     fetchJson(`https://ipwho.is/${encodeURIComponent(ip)}`, 'ipwho', ms),
+    fetchJson(`https://ipapi.co/${encodeURIComponent(ip)}/json/`, 'ipapi.co', ms),
     config.ipqsKey
       ? fetchJson(
           `https://proxycheck.io/v2/${encodeURIComponent(ip)}?key=${config.ipqsKey}&vpn=1&asn=1&risk=1`,
@@ -99,62 +145,39 @@ export async function lookupIp(ip) {
       : Promise.resolve(null)
   ]);
 
-  const data =
-    primary && primary.status === 'success'
-      ? primary
-      : second && second.success !== false && second.country_code
-        ? whoToIpApi(second)
-        : null;
+  const picked = fromIpApi(primary) || fromWho(second) || fromCo(third) || null;
+  const doubleCheck = pc?.[ip] || null;
 
-  const doubleCheck = third?.[ip] || null;
-
-  // 全滅 → 例外にせず degraded。呼び側で「判定不能なので通す」に倒す
-  if (!data && !doubleCheck) {
-    const out = { ok: false, degraded: true, flagsKnown: false, reason: 'lookup-failed', ip };
+  if (!picked && !doubleCheck) {
+    const reason = cgnat ? 'cgnat' : 'lookup-failed';
+    const out = { ok: false, degraded: true, flagsKnown: false, reason, ip };
     cache.set(ip, { at: Date.now(), data: out });
     return out;
   }
 
-  const flagsKnown = !!(primary?.status === 'success' || doubleCheck);
-
-  const isProxy = !!primary?.proxy || doubleCheck?.proxy === 'yes' || doubleCheck?.type === 'VPN';
-  const isHosting = !!primary?.hosting || doubleCheck?.type === 'Hosting';
-  const isTor =
-    /tor/i.test(primary?.isp || '') || /tor/i.test(primary?.org || '') || doubleCheck?.type === 'TOR';
-  const isMobile = !!primary?.mobile || doubleCheck?.type === 'Mobile';
+  // フラグは ip-api か proxycheck で取れたときだけ「既知」とする。
+  const flagsKnown = !!picked?.flags || !!doubleCheck;
+  const isProxy =
+    !!picked?.flags?.proxy || doubleCheck?.proxy === 'yes' || doubleCheck?.type === 'VPN';
+  const isHosting = !!picked?.flags?.hosting || doubleCheck?.type === 'Hosting';
+  const isTor = !!picked?.flags?.tor || doubleCheck?.type === 'TOR';
+  const isMobile = !!picked?.flags?.mobile || doubleCheck?.type === 'Mobile';
 
   const result = {
     ok: true,
     ip,
     degraded: false,
     flagsKnown,
-    // フラグが取れていない場合は false 固定にせず、判定側でスキップさせる
     isProxy,
     isHosting,
     isTor,
     isMobile,
     clean: flagsKnown ? !isProxy && !isHosting && !isTor : false,
-    // 片方のソースだけで判定した場合は true（地理情報が欠ける）
-    partial: !data,
-    geo: {
-      country: data?.country,
-      countryCode: data?.countryCode,
-      region: data?.regionName,
-      city: data?.city,
-      district: data?.district,
-      zip: data?.zip,
-      lat: data?.lat,
-      lon: data?.lon,
-      timezone: data?.timezone
-    },
-    net: {
-      isp: data?.isp,
-      org: data?.org,
-      as: data?.as,
-      asname: data?.asname,
-      reverse: data?.reverse
-    },
-    raw: primary,
+    // 地理情報が欠けている（フラグだけ取れた）場合
+    partial: !picked,
+    geo: picked?.geo || {},
+    net: picked?.net || {},
+    raw: primary || second || third || null,
     doubleCheck
   };
 
