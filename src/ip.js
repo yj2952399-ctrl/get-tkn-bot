@@ -1,14 +1,10 @@
 /**
  * 回線情報の取得。
- *  - ip-api の無料枠は HTTPS 非対応（403 "SSL unavailable"）なので http で叩く。
- *    ここが https だったため本命が常に失敗し、実質 1 系統しか生きていなかった。
- *  - 取得元は 3 系統を並列で投げ、優先順（ip-api → ipwho → ipapi.co）で採用。
- *  - 全体デッドライン（ipDeadlineMs）を設け、待ち続けない。
- *  - 全滅時は例外にせず { ok:false, degraded:true } を返す（呼び側で判定をスキップ）。
- *  - フラグ（proxy / hosting / mobile）が本当に取れたか flagsKnown で明示。
- *  - CGNAT は reason='cgnat' で区別する（モバイル回線では正常値なので
- *    「private-ip」と一括りにすると必ず落ちる）。
- *  - 失敗も短 TTL でキャッシュし、連打で API を焼かない。
+ *  - ip-api の無料枠は HTTPS 非対応（403）なので http で叩く。
+ *  - 取得元は 4 系統を並列、優先順（ip-api → ipwho → ipapi.co → ipinfo）で採用。
+ *  - 全滅時は { ok:false, degraded:true } で返し、呼び側で判定をスキップ。
+ *  - CGNAT は reason='cgnat' で区別（モバイル回線では正常値）。
+ *  - どの候補で失敗したかを candidates に残す（/health/ip で確認できる）。
  */
 import { config } from './config.js';
 import { isPrivateIp } from './util.js';
@@ -21,28 +17,29 @@ const TTL = 10 * 60 * 1000;
 const FAIL_TTL = 60 * 1000;
 
 const isCgnat = (ip) => /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(String(ip || ''));
+const torLike = (s) => /tor/i.test(String(s || ''));
 
-async function fetchJson(url, label, ms) {
+async function fetchJson(url, label, ms, candidates) {
   try {
     const r = await fetch(url, {
       signal: AbortSignal.timeout(Math.max(ms, 300)),
       headers: { accept: 'application/json', 'user-agent': 'discord-verify/1.0' }
     });
     if (!r.ok) {
+      candidates?.push(`${label}:http${r.status}`);
       console.warn(`[ip] ${label} HTTP ${r.status}`);
       return null;
     }
     const j = await r.json().catch(() => null);
+    if (!j) candidates?.push(`${label}:empty`);
     return j || null;
   } catch (e) {
+    candidates?.push(`${label}:${e?.name || 'err'}`);
     console.warn(`[ip] ${label} 取得失敗: ${e?.message || e}`);
     return null;
   }
 }
 
-const torLike = (s) => /tor/i.test(String(s || ''));
-
-/** ip-api の応答 → 共通形 */
 function fromIpApi(j) {
   if (!j || j.status !== 'success') return null;
   return {
@@ -67,7 +64,6 @@ function fromIpApi(j) {
   };
 }
 
-/** ipwho.is → 共通形（フラグは未提供） */
 function fromWho(w) {
   if (!w || w.success === false || !w.country_code) return null;
   return {
@@ -90,7 +86,6 @@ function fromWho(w) {
   };
 }
 
-/** ipapi.co → 共通形（フラグは未提供） */
 function fromCo(c) {
   if (!c || c.error || !c.country_code) return null;
   return {
@@ -109,13 +104,35 @@ function fromCo(c) {
   };
 }
 
+function fromInfo(i) {
+  if (!i || i.bogon || !i.country) return null;
+  const [lat, lon] = String(i.loc || '').split(',');
+  return {
+    geo: {
+      country: i.country,
+      countryCode: i.country,
+      region: i.region,
+      city: i.city,
+      zip: i.postal,
+      lat: lat ? Number(lat) : undefined,
+      lon: lon ? Number(lon) : undefined,
+      timezone: i.timezone
+    },
+    net: {
+      isp: i.org,
+      org: i.org,
+      as: (i.org || '').split(' ')[0] || undefined,
+      asname: i.org
+    },
+    flags: null
+  };
+}
+
 export async function lookupIp(ip) {
   if (!ip) return { ok: false, degraded: true, flagsKnown: false, reason: 'no-ip', ip };
 
-  const priv = isPrivateIp(ip);
   const cgnat = isCgnat(ip);
-  // CGNAT は引けることがあるので試す。ループバック / RFC1918 / ULA は即断。
-  if (priv && !cgnat) {
+  if (isPrivateIp(ip) && !cgnat) {
     return { ok: false, degraded: true, flagsKnown: false, reason: 'private-ip', ip };
   }
 
@@ -126,36 +143,38 @@ export async function lookupIp(ip) {
   }
 
   const ms = Math.max(Math.min(config.ipDeadlineMs, config.ipTimeoutMs), 300);
+  const candidates = [];
 
-  // 並列。直列だと待ち時間が積み上がる。
-  const [primary, second, third, pc] = await Promise.all([
+  const [primary, second, third, fourth, pc] = await Promise.all([
     fetchJson(
       `http://ip-api.com/json/${encodeURIComponent(ip)}?fields=${FIELDS}&lang=ja`,
       'ip-api',
-      ms
+      ms,
+      candidates
     ),
-    fetchJson(`https://ipwho.is/${encodeURIComponent(ip)}`, 'ipwho', ms),
-    fetchJson(`https://ipapi.co/${encodeURIComponent(ip)}/json/`, 'ipapi.co', ms),
+    fetchJson(`https://ipwho.is/${encodeURIComponent(ip)}`, 'ipwho', ms, candidates),
+    fetchJson(`https://ipapi.co/${encodeURIComponent(ip)}/json/`, 'ipapi.co', ms, candidates),
+    fetchJson(`https://ipinfo.io/${encodeURIComponent(ip)}/json`, 'ipinfo', ms, candidates),
     config.ipqsKey
       ? fetchJson(
           `https://proxycheck.io/v2/${encodeURIComponent(ip)}?key=${config.ipqsKey}&vpn=1&asn=1&risk=1`,
           'proxycheck',
-          ms
+          ms,
+          candidates
         )
       : Promise.resolve(null)
   ]);
 
-  const picked = fromIpApi(primary) || fromWho(second) || fromCo(third) || null;
+  const picked = fromIpApi(primary) || fromWho(second) || fromCo(third) || fromInfo(fourth) || null;
   const doubleCheck = pc?.[ip] || null;
 
   if (!picked && !doubleCheck) {
     const reason = cgnat ? 'cgnat' : 'lookup-failed';
-    const out = { ok: false, degraded: true, flagsKnown: false, reason, ip };
+    const out = { ok: false, degraded: true, flagsKnown: false, reason, ip, candidates };
     cache.set(ip, { at: Date.now(), data: out });
     return out;
   }
 
-  // フラグは ip-api か proxycheck で取れたときだけ「既知」とする。
   const flagsKnown = !!picked?.flags || !!doubleCheck;
   const isProxy =
     !!picked?.flags?.proxy || doubleCheck?.proxy === 'yes' || doubleCheck?.type === 'VPN';
@@ -173,11 +192,11 @@ export async function lookupIp(ip) {
     isTor,
     isMobile,
     clean: flagsKnown ? !isProxy && !isHosting && !isTor : false,
-    // 地理情報が欠けている（フラグだけ取れた）場合
     partial: !picked,
     geo: picked?.geo || {},
     net: picked?.net || {},
-    raw: primary || second || third || null,
+    candidates,
+    raw: primary || second || third || fourth || null,
     doubleCheck
   };
 
