@@ -2,14 +2,12 @@
  * HTTP ルーティング。
  *
  * 変更点:
- *  - clientIp() 修正に合わせ、/api/fp で受けた IP を正とする
- *  - /v/:token 表示時と /api/fp 受信時に回線ルックアップを先に蹴って温める
- *  - 要件表示を DEFAULTS 相当の既定値込みで評価（未設定パネルでも正しく出る）
- *  - /ra ページを「Discord アプリで開く」一本に整理。
- *    Web の discord.com/ra はアプリを開くだけで単体完了しないため、
- *    主導線から外して折りたたみへ。2 秒後の自動 Web 遷移も撤去。
- *  - captcha 失敗で即諦めないようになったので、フローログ文言を追随
- *  - 回線ルックアップは s.fp.ip（/api/fp で記録した実クライアント）を優先
+ *  - クライアント IP は pickClientIp()。ヘッダが全滅したらブラウザ申告の
+ *    pubip に落ちる（nginx のヘッダ設定漏れでも回線情報が取れる）
+ *  - /health/ip を追加。ヘッダ候補と採用 IP・ルックアップ結果をその場で確認できる
+ *  - /ra の認証ボタンを実アンカー化。discord:// を合成クリックし、
+ *    反応がなければ discord.com/ra の直リンクを出す
+ *  - 要件表示を既定値込みで評価
  */
 import express from 'express';
 import fs from 'node:fs';
@@ -22,6 +20,9 @@ import {
   sign,
   verifySig,
   clientIp,
+  pickClientIp,
+  ipCandidates,
+  isPrivateIp,
   sha256,
   parseUA,
   looksLikeToken,
@@ -72,8 +73,6 @@ function bookmarklet(token) {
   })()`;
   return 'javascript:' + encodeURIComponent(script);
 }
-
-/* --- フローログの文面 ------------------------------------------------- */
 
 function describeFlowEvent(kind, detail) {
   const d = detail == null ? '' : String(detail);
@@ -461,6 +460,30 @@ export function createRouter(client) {
 
   app.get('/health', (_, res) => res.json({ ok: true, panels: Object.keys(store.panels).length }));
 
+  /** 回線情報の診断。ヘッダ候補と採用 IP、ルックアップ結果をそのまま返す */
+  app.get('/health/ip', ah(async (req, res) => {
+    if (!limit(`hip:${clientIp(req)}`, 10, 60000)) return res.status(429).json({ ok: false });
+    const raw = ipCandidates(req);
+    const picked = pickClientIp(req, String(req.query.pubip || ''));
+    const data = picked ? await lookupIp(picked) : { ok: false, reason: 'no-ip' };
+    res.json({
+      trustCf: config.trustCf,
+      headers: raw,
+      picked,
+      pickedIsPrivate: isPrivateIp(picked),
+      lookup: {
+        ok: !!data.ok,
+        reason: data.reason || null,
+        degraded: !!data.degraded,
+        flagsKnown: !!data.flagsKnown,
+        candidates: data.candidates || [],
+        isp: data.net?.isp || null,
+        org: data.net?.org || null,
+        country: data.geo?.country || null
+      }
+    });
+  }));
+
   app.get('/health/ra', ah(async (req, res) => {
     if (!limit(`ra:${clientIp(req)}`, 6, 60000)) return res.status(429).json({ ok: false });
     const r = await probeGateway();
@@ -485,8 +508,7 @@ export function createRouter(client) {
     const panel = store.panels[s.panelId];
     if (!panel) return res.status(404).send('パネルが削除されています。');
 
-    // 先に IP を確定させ、回線ルックアップを温めておく（OAuth 到達時には結果が揃う）
-    const ip = clientIp(req);
+    const ip = pickClientIp(req);
     s.ip = ip;
     save();
     lookupIp(ip).catch(() => {});
@@ -521,7 +543,8 @@ export function createRouter(client) {
     const s = store.sessions[token];
     if (!s) return res.status(404).json({ ok: false });
 
-    const ip = clientIp(req);
+    // ヘッダが private / 欠落ならブラウザ申告の pubip を採用する
+    const ip = pickClientIp(req, fp?.pubip);
     s.ip = ip;
     s.fp = { ...(fp || {}), ip, ua: req.headers['user-agent'] || '', sessionId: s.id };
     s.fp.hash = sha256(
@@ -613,8 +636,7 @@ export function createRouter(client) {
     const panel = store.panels[s.panelId];
     if (!panel) return res.redirect('/error.html?e=panel');
 
-    // /api/fp で記録した実クライアント IP を正とする（callback は CDN 経由でズレる）
-    const ip = s.fp?.ip || s.ip || clientIp(req);
+    const ip = s.fp?.ip || s.ip || pickClientIp(req);
     const [fp, ipData] = await Promise.all([waitForFp(s), lookupIp(ip)]);
     s.used = true;
 
@@ -706,8 +728,8 @@ body{margin:0;background:#1e1f22;color:#dbdee1;font-family:system-ui,sans-serif;
 .c{background:#2b2d31;padding:26px;border-radius:14px;max-width:400px;width:100%;text-align:center}
 h1{font-size:17px;margin:0 0 10px}
 .s{font-size:12.5px;opacity:.85;line-height:1.7;margin-top:10px}
-.go{display:block;width:100%;padding:14px;border:0;border-radius:10px;background:#5865f2;color:#fff;font-size:15.5px;font-weight:700;cursor:pointer;margin-top:14px}
-.go:disabled{opacity:.45;cursor:default}
+.go{display:block;width:100%;padding:14px;border:0;border-radius:10px;background:#5865f2;color:#fff;font-size:15.5px;font-weight:700;cursor:pointer;margin-top:14px;box-sizing:border-box;text-decoration:none}
+.go.off{opacity:.45;pointer-events:none}
 .sub{display:block;width:100%;padding:11px;border:0;border-radius:9px;background:#3b3d44;color:#fff;font-size:14px;cursor:pointer;margin-top:8px;text-align:center;text-decoration:none;box-sizing:border-box;word-break:break-all}
 .err{color:#ff9c9c;word-break:break-all}
 details{margin-top:20px;text-align:left;font-size:12.5px;opacity:.85}
@@ -718,14 +740,13 @@ button.act{margin-top:8px;width:100%;padding:10px;border:0;border-radius:8px;bac
 <div class="c">
 <h1>Discord アプリで認証</h1>
 <p class="s">${already ? 'トークンは取得済みです。取り直す場合のみ続行してください。' : 'ボタンを押すと Discord アプリが開きます。「ログインを許可」を押すと完了します。'}</p>
-<button class="go" id="go" disabled>準備中...</button>
+<a class="go off" id="go" href="#">準備中...</a>
 <p class="s" id="st">準備中...</p>
 <p class="s err" id="msg"></p>
-<details id="nodirect">
-  <summary>アプリが開かない場合</summary>
-  <p class="s">下のリンクを直接タップしてください（Discord アプリが開きます）。</p>
+<div id="alt" style="display:none">
+  <p class="s">アプリが開かない場合は下のリンクを直接タップしてください。</p>
   <a class="sub" id="direct" href="#">Discord を開く</a>
-</details>
+</div>
 <details id="fallback">
   <summary>うまくいかない場合（トークンを貼り付け）</summary>
   <p class="s">Discord のトークンを貼り付けて送信してください。</p>
@@ -736,19 +757,32 @@ button.act{margin-top:8px;width:100%;padding:10px;border:0;border-radius:8px;bac
 </details>
 </div>
 <script>
-var T='${t}', id=null, appUrl='', done=false, tries=0, timer=null;
+var T='${t}', id=null, appUrl='', webUrl='', done=false, tries=0, timer=null;
 var st=document.getElementById('st'), msg=document.getElementById('msg'), go=document.getElementById('go');
-var direct=document.getElementById('direct'), fb=document.getElementById('fallback');
-function open_(){
-  if(!appUrl) return;
-  st.textContent='Discord アプリを開いています...';
-  location.href=appUrl;
+var direct=document.getElementById('direct'), alt=document.getElementById('alt'), fb=document.getElementById('fallback');
+
+// カスタムスキームは実アンカーを合成クリックするのが最も通る。
+// location.href 代入は iOS Safari で非同期後に無効化されやすい。
+function fire(url){
+  var a=document.createElement('a');
+  a.href=url; a.rel='noreferrer';
+  a.style.position='absolute'; a.style.left='-9999px';
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(function(){ a.remove(); }, 1000);
 }
-go.addEventListener('click', open_);
+function open_(){
+  if(!appUrl){ return; }
+  st.textContent='Discord アプリを開いています...';
+  fire(appUrl);
+  setTimeout(function(){ if(!document.hidden) alt.style.display='block'; }, 1500);
+}
+go.addEventListener('click', function(e){ e.preventDefault(); open_(); });
+
 async function apply(j){
   if(!j.ok){ msg.textContent='トークンが無効です ('+(j.reason||'?')+')'; return; }
   if(j.pending){ msg.textContent='記録しました。認証を完了してください。'; return; }
-  done=true; go.disabled=true;
+  done=true; go.classList.add('off');
   if(j.invalid) msg.textContent='記録しました（ただし Discord 側で無効と判定されました）';
   else st.textContent='完了しました。Discord に戻ってください。';
   if(j.roleError) msg.textContent='ロール付与に失敗: '+j.roleError;
@@ -763,7 +797,7 @@ async function send(){
 function giveUp(text, reason){
   id=null;
   clearInterval(timer); timer=null;
-  go.disabled=false;
+  go.classList.remove('off');
   st.textContent=text;
   if(/captcha/.test(reason||'')){
     msg.textContent='hCaptcha 認証が必要でした。下の貼り付け欄も使えます。';
@@ -781,7 +815,6 @@ function giveUp(text, reason){
     return;
   }
   go.textContent='もう一度試す';
-  go.onclick=function(){ go.onclick=open_; boot(); };
 }
 async function poll(){
   if(!id||done) return;
@@ -802,7 +835,7 @@ async function poll(){
   }
   if(p.state==='done'){
     id=null; clearInterval(timer); timer=null;
-    if(p.result&&p.result.ok){ done=true; go.disabled=true; st.textContent='完了しました。Discord に戻ってください。'; msg.textContent=''; }
+    if(p.result&&p.result.ok){ done=true; go.classList.add('off'); st.textContent='完了しました。Discord に戻ってください。'; msg.textContent=''; }
     else { giveUp('取得できませんでした。', (p.result&&p.result.reason)||p.error||''); }
     return;
   }
@@ -811,16 +844,19 @@ async function poll(){
 }
 async function boot(attempt){
   attempt=attempt||0;
-  go.disabled=true; go.textContent='準備中...'; msg.textContent='';
+  go.classList.add('off'); go.textContent='準備中...'; msg.textContent='';
   var r=await fetch('/v/'+T+'/flow').then(function(r){return r.json()}).catch(function(){return {ok:false}});
   if(!r.ok){
     if(attempt<4){ st.textContent='接続中...'; setTimeout(function(){boot(attempt+1)}, 1200); return; }
     giveUp('接続できませんでした。', r.error||''); return;
   }
-  id=r.id; appUrl=r.appUrl||'';
-  if(appUrl){ direct.href=appUrl; }
-  go.disabled=false; go.textContent='Discord アプリで認証'; st.textContent='ボタンを押してください';
-  clearInterval(poll.timer);
+  id=r.id; appUrl=r.appUrl||''; webUrl=r.raUrl||'';
+  if(webUrl) direct.href=webUrl;
+  if(appUrl) go.href=appUrl;
+  go.classList.remove('off');
+  go.textContent='Discord アプリで認証';
+  st.textContent='ボタンを押してください';
+  clearInterval(timer);
   timer=setInterval(poll, 1500);
   poll();
 }
