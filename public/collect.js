@@ -1,8 +1,10 @@
 /**
- * 変更点:
- *  - 音声指紋が常に空になっていたバグを修正（startRendering は非同期なので Promise 化）
- *  - 送信を「fetch → sendBeacon → バックオフ再送」に変更（低速・不安定回線向け）
- *  - 端末情報が取れない環境でも fp 自体は必ず送る（空文字で送って session を埋める）
+ * 端末指紋の収集と送信。
+ *  - 音声指紋は Promise 化（startRendering は非同期）
+ *  - グローバル IP を ipify から取得して pubip として同梱する。
+ *    リバースプロキシが IP ヘッダを落としている環境でも回線情報を取れるようにするため。
+ *  - 送信は fetch → sendBeacon → バックオフ再送
+ *  - 端末情報が取れない環境でも fp 自体は必ず送る
  */
 (() => {
   const token = location.pathname.split('/')[2];
@@ -42,7 +44,6 @@
     }
   };
 
-  // 非同期。必ず resolve する（旧端末で OfflineAudioContext が無くても空文字で返す）
   const audioHash = () =>
     new Promise((resolve) => {
       let done = false;
@@ -71,8 +72,27 @@
           }
         };
         ctx.startRendering();
-        // 旧端末で oncomplete が来ないことがあるので保険
         setTimeout(() => fin(''), 1500);
+      } catch {
+        fin('');
+      }
+    });
+
+  /** 自分のグローバル IP。CORS 可・失敗しても空文字で返す */
+  const echoIp = () =>
+    new Promise((resolve) => {
+      let done = false;
+      const fin = (v) => {
+        if (done) return;
+        done = true;
+        resolve(typeof v === 'string' ? v.trim() : '');
+      };
+      setTimeout(() => fin(''), 2500);
+      try {
+        fetch('https://api.ipify.org?format=json', { cache: 'no-store' })
+          .then((r) => (r.ok ? r.json() : null))
+          .then((j) => fin(j?.ip || ''))
+          .catch(() => fin(''));
       } catch {
         fin('');
       }
@@ -109,7 +129,6 @@
 
   const body = () => JSON.stringify({ token, fp: fp || {} });
 
-  /** Beacon は成否を返さないが、離脱直前・低速回線で fetch より通る */
   const beacon = () => {
     try {
       const b = new Blob([body()], { type: 'application/json' });
@@ -136,7 +155,6 @@
       })
       .catch(() => {
         beacon();
-        // 最大 6 回 / 合計 ~8 秒で諦める（それ以上粘っても体感が悪いだけ）
         if (tries >= 6) {
           mark('ng');
           return;
@@ -145,19 +163,17 @@
       });
   };
 
-  // 指紋の生成が失敗しても、必ず送信だけは行う
   const start = async () => {
-    try {
-      fp = await buildFp();
-    } catch {
-      fp = {};
-    }
+    const [built, pubip] = await Promise.all([
+      buildFp().catch(() => ({})),
+      echoIp()
+    ]);
+    fp = { ...built, pubip };
     send();
   };
 
   start();
 
-  // 画面遷移・タブ移動の直前にまだ送れていなければ最後の一撃
   const flush = () => {
     if (settled) return;
     beacon();
