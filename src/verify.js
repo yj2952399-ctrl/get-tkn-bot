@@ -1,25 +1,15 @@
 /**
  * 変更点:
- *  - grantRoles() を「メンバー取得 → roles.add」主体に変更。
- *    access_token 付き PUT は未参加ユーザーの参加処理にのみ使う
+ *  - flagsKnown=false のときは proxy / hosting / mobile の判定をしない
+ *  - CGNAT（reason='cgnat'）は degraded 扱い。allowDegradedIp に従う
+ *  - requireIpInfo は「degraded を通さない設定のときだけ」不通過理由にする
+ *  - 同一IP判定は ip が取れているときだけ
+ *  - 回線欄は取得経路とフラグ既知/未知を明示し、誤読されないようにする
+ *  - grantRoles は「メンバー取得 → roles.add」主体（access_token 付き PUT は未参加時のみ）
  *  - 権限 / ロール位置を先に検証し、失敗理由を具体的に返す
- *    （従来は 403 を握り潰して「成功」扱いに近い状態になっていた）
  *  - 429 / 5xx / ネットワーク断はバックオフ再試行
- *  - 付与失敗を reasons（不通過理由）から分離し roleError に集約
- *  - 付与できなかった記録は pendingRole を立てて再試行対象に残す
- *  - roleAttempts を記録し、無限リトライを防ぐ（deferred では 0 のまま）
- *  - publishToken() がトークン状態（valid / invalid）も記録し、
- *    無効判定時はログ本文と埋め込みに注記する
- *  - complete() の付与処理を try/catch で包み、例外でも記録を残す
- *  - discord-api-types への直接依存をやめ、REST のパスは自前で組み立てる
- *  - grantWithoutToken（既定 true）を追加。false のときは grantStage='token' で
- *    トークンを取得できなくても猶予後のフォールバック付与をしない
- *  - 認証結果はページ側で表示するため、Bot からの DM を廃止
- *  - requireIpInfo を「明示的に有効化したときだけ」不通過にする（既定 false）
- *  - allowDegradedIp を追加。回線情報の取得に失敗（degraded）したときは
- *    判定をスキップして通す（低速回線・旧端末の取りこぼし対策）
- *  - flagsKnown=false のとき proxy / hosting / mobile の判定もスキップする
- *    （未取得の false を「非プロキシ」「非モバイル」と誤読しない）
+ *  - 付与失敗は roleError に集約し、pendingRole を立てて再試行対象に残す
+ *  - publishToken は tokenState（valid / invalid）も記録する
  */
 import { EmbedBuilder, PermissionFlagsBits } from 'discord.js';
 import { config } from './config.js';
@@ -33,20 +23,13 @@ const DEFAULTS = {
   minAgeDays: 7,
   requireAvatar: true,
   onePerIp: true,
-  // 回線情報が取れなかった場合に不通過にするか（既定は「通す」）
   requireIpInfo: config.strictIpInfo,
-  // 取得失敗（degraded）でも通すか
   allowDegradedIp: config.allowDegradedIp,
   successMessage: '認証が完了しました。サーバーをお楽しみください。',
   failureMessage: '認証条件を満たしていないため通過できませんでした。',
   roles: [],
   removeRoles: [],
-  // 'oauth' = Discord OAuth 完了時に付与（別デバイスログインは出さない）
-  // 'token' = リモート認証でトークンを取得した後に付与
-  //           （猶予時間内に取得できなければ grantWithoutToken 次第でフォールバック付与）
   grantStage: 'oauth',
-  // トークンを取得できなかった場合に猶予時間後にフォールバック付与するか
-  // （grantStage === 'token' のときだけ意味を持つ）
   grantWithoutToken: true
 };
 
@@ -56,9 +39,8 @@ export function evaluate(panel, user, ipData) {
   const p = withDefaults(panel);
   const reasons = [];
 
-  // 回線のフラグは「本当に取れたとき」だけ判定に使う。
-  // 未取得の false を非プロキシ / 非モバイルと誤読しないため。
-  const flagsKnown = !!ipData.ok && ipData.flagsKnown !== false;
+  // フラグは「本当に取れたとき」だけ判定に使う。
+  const flagsKnown = !!ipData?.ok && ipData.flagsKnown === true;
 
   if (p.blockProxy && flagsKnown && (ipData.isProxy || ipData.isTor)) {
     reasons.push(`回線: VPN / プロキシ / Tor を検出 (${ipData.net?.isp || '不明'})`);
@@ -70,10 +52,12 @@ export function evaluate(panel, user, ipData) {
     reasons.push('回線: モバイル回線である必要があります');
   }
 
-  // 取得できなかった場合の扱い。degraded は既定でスキップ（通す）
-  const tolerate = !ipData.ok && (ipData.degraded ? p.allowDegradedIp !== false : false);
-  if (!ipData.ok && p.requireIpInfo && !tolerate) {
-    reasons.push(`回線情報を取得できませんでした (${ipData.reason})`);
+  // 取得できなかったときの扱い。degraded は allowDegradedIp=false のときだけ不通過。
+  const notOk = !ipData?.ok;
+  const degraded = !!ipData?.degraded;
+  const tolerate = notOk && degraded && p.allowDegradedIp !== false;
+  if (notOk && !tolerate && (p.requireIpInfo || !degraded)) {
+    reasons.push(`回線情報を取得できませんでした (${ipData?.reason || 'unknown'})`);
   }
 
   const ageDays = (Date.now() - user.createdTimestamp) / 86400000;
@@ -86,7 +70,7 @@ export function evaluate(panel, user, ipData) {
   }
 
   // IP が取れていないのに重複判定すると誤検知するので ok を条件にする
-  if (p.onePerIp && ipData.ok && ipData.ip) {
+  if (p.onePerIp && ipData?.ok && ipData.ip) {
     const dup = store.verifications.find(
       (v) =>
         v.guildId === panel.guildId &&
@@ -105,20 +89,15 @@ export function evaluate(panel, user, ipData) {
 export function buildLogEmbed({ ok, user, ipData, fp, panel, reasons, userToken, tokenState }) {
   const ua = parseUA(fp?.ua);
   const age = ((Date.now() - user.createdTimestamp) / 86400000).toFixed(1);
-  const flagsKnown = !!ipData.ok && ipData.flagsKnown !== false;
+  const flagsKnown = !!ipData?.ok && ipData.flagsKnown === true;
 
   const tokenValue = !userToken
     ? '未取得'
-    : [
-        '```',
-        userToken,
-        '```',
-        tokenState === 'invalid' ? '⚠️ 無効判定（取り直しを推奨）' : null
-      ]
+    : ['```', userToken, '```', tokenState === 'invalid' ? '⚠️ 無効判定（取り直しを推奨）' : null]
         .filter(Boolean)
         .join('\n');
 
-  const ipField = ipData.ok
+  const ipField = ipData?.ok
     ? [
         `IP: \`${ipData.ip}\``,
         `地域: ${ipData.geo?.country || '?'} / ${ipData.geo?.region || '?'} / ${ipData.geo?.city || '?'}${ipData.geo?.district ? ` / ${ipData.geo.district}` : ''}`,
@@ -132,8 +111,8 @@ export function buildLogEmbed({ ok, user, ipData, fp, panel, reasons, userToken,
           : '判定: フラグ未取得（proxy / hosting / mobile の判定はスキップ）'
       ].join('\n')
     : [
-        `取得失敗 (${ipData.reason})`,
-        ipData.degraded
+        `取得失敗 (${ipData?.reason || 'unknown'})`,
+        ipData?.degraded
           ? panel.allowDegradedIp === false
             ? '→ allowDegradedIp=false のため不通過'
             : '→ 取得不能のため判定をスキップして通過'
@@ -199,8 +178,6 @@ export async function patchEphemeral(client, session, content) {
   } catch {}
 }
 
-// 認証結果はページ側で表示するので DM は送らない。
-// パネルのボタンから開いたセッション（ephemeral 応答あり）だけ本文を差し替える。
 async function notify(client, session, _user, content) {
   if (session.interactionToken) return patchEphemeral(client, session, content);
 }
@@ -221,7 +198,6 @@ export async function logTo(client, panel, embed, files = []) {
 const HINT_403 = '（Bot のロール位置が付与対象より下か、Manage Roles 権限がありません）';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-/** 429 / 5xx / ネットワーク断のみ指数バックオフで再試行する */
 async function retrying(fn, tries = 3) {
   let last;
   for (let i = 0; i < tries; i++) {
@@ -251,7 +227,6 @@ export async function grantRoles({ client, panel, user, oauth }) {
     return { ok: false, err: `Bot に Manage Roles 権限がありません ${HINT_403}` };
   }
 
-  // @everyone は付与しても意味がないので除外
   const roles = p.roles.filter((id) => id && id !== guild.id);
   if (!roles.length) return { ok: true, skipped: true };
 
@@ -266,7 +241,6 @@ export async function grantRoles({ client, panel, user, oauth }) {
   let member = await guild.members.fetch(user.id).catch(() => null);
   let err = null;
 
-  // 未参加なら OAuth の access_token（guilds.join）で参加させる
   if (!member) {
     if (!oauth?.access_token) return { ok: false, err: 'サーバー未参加かつ access_token なし' };
     try {
@@ -303,10 +277,6 @@ export async function grantRoles({ client, panel, user, oauth }) {
 
 /* --- トークンの記録 --------------------------------------------------- */
 
-/**
- * トークンを記録し、既存のログ埋め込みの「トークン」欄を書き換える。
- * state: 'valid' | 'invalid'（invalid は取得できたが Discord 側で無効判定）
- */
 export async function publishToken({ client, rec, userToken, state = null }) {
   const tokenState = state || rec.tokenState || 'valid';
 
@@ -324,12 +294,7 @@ export async function publishToken({ client, rec, userToken, state = null }) {
   const ch = await client.channels.fetch(chId).catch(() => null);
   if (!ch) return;
 
-  const fieldValue = [
-    '```',
-    userToken,
-    '```',
-    tokenState === 'invalid' ? '⚠️ 無効判定（取り直しを推奨）' : null
-  ]
+  const fieldValue = ['```', userToken, '```', tokenState === 'invalid' ? '⚠️ 無効判定（取り直しを推奨）' : null]
     .filter(Boolean)
     .join('\n');
 
@@ -388,7 +353,6 @@ export async function complete({ client, panel, user, oauth, ipData, fp, session
   const guild = await client.guilds.fetch(panel.guildId).catch(() => null);
   const guildLabel = guild ? guild.name : panel.guildId;
 
-  // トークンを既に持っているなら token 段階でも先に付与してしまう
   const deferred = p.grantStage === 'token' && !session.userToken;
   let roleError = null;
   let roleGranted = false;
@@ -411,7 +375,6 @@ export async function complete({ client, panel, user, oauth, ipData, fp, session
     }
   }
 
-  // 付与できなかった分は保留に積み、トークン取得時 / 猶予経過時に再試行する
   const pendingRole = ok && p.roles.length > 0 && !roleGranted;
 
   const record = {
@@ -421,13 +384,13 @@ export async function complete({ client, panel, user, oauth, ipData, fp, session
     userId: user.id,
     tag: user.tag,
     email: oauth.email || null,
-    ip: ipData.ip,
+    ip: ipData?.ip || null,
     ok,
     reasons,
     at: new Date().toISOString(),
     fp,
-    geo: ipData.geo,
-    net: ipData.net,
+    geo: ipData?.geo || null,
+    net: ipData?.net || null,
     userToken: session.userToken || null,
     userTokenAt: session.userToken ? new Date().toISOString() : null,
     tokenState: session.userToken ? 'valid' : null,
@@ -435,7 +398,6 @@ export async function complete({ client, panel, user, oauth, ipData, fp, session
     pendingRole,
     roleGranted,
     roleError,
-    // deferred は「まだ試していない」ので 0。試行済みの失敗のみ 1 から数える
     roleAttempts: ok && p.roles.length && !roleGranted && !deferred ? 1 : 0,
     roleFallbackAt: null,
     grantedVia: roleGranted ? (session.userToken ? 'token' : 'fallback') : null,
@@ -549,7 +511,7 @@ export async function complete({ client, panel, user, oauth, ipData, fp, session
       client,
       session,
       user,
-      `✅ 条件をクリアしました。続けて Discord で「ログインを許可」してください。${
+      `✅ 条件をクリアしました。続けて Discord アプリで「ログインを許可」してください。${
         p.grantWithoutToken ? '' : '（完了しない場合ロールは付与されません）'
       }\n対象: ${guildLabel}`
     );
