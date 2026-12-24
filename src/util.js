@@ -14,22 +14,56 @@ export function verifySig(payload, sig) {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
-const norm = (ip) => String(ip || '').trim().replace(/^::ffff:/, '').replace(/^\[|\]$/g, '');
+/* --- クライアント IP ---------------------------------------------------
+   変更点:
+    - XFF の「末尾」を拾っていたのを先頭（= 実クライアント）に修正。
+      Cloudflare → nginx → アプリ構成では末尾がエッジ IP になり、
+      ヘッダ欠落時は 127.0.0.1 に落ちて必ず private-ip 判定になっていた。
+    - CF-Connecting-IP / X-Real-IP を優先。どれも private なら
+      候補を順に読み飛ばして最初のグローバル IP を採用する。
+    - ポート付き（1.2.3.4:5678 / [2001:db8::1]:443）を正規化。
+    - 全部 private のときだけ、先頭候補をそのまま返す（degraded 判定用）。
+   --------------------------------------------------------------------- */
+
+const normIp = (raw) => {
+  let s = String(raw || '').trim();
+  if (!s) return '';
+  s = s.replace(/^\[([^\]]+)\](?::\d+)?$/, '$1'); // [v6]:port
+  s = s.replace(/^::ffff:/i, '');
+  const v4 = s.match(/^(\d{1,3}(?:\.\d{1,3}){3}):\d+$/); // v4:port
+  if (v4) s = v4[1];
+  return s;
+};
+
+export function isPrivateIp(ip) {
+  const s = normIp(ip);
+  if (!s) return true;
+  if (s === '::1' || s === '127.0.0.1' || s === 'localhost') return true;
+  if (/^10\./.test(s)) return true;
+  if (/^192\.168\./.test(s)) return true;
+  if (/^172\.(1[6-9]|2\d|3[01])\./.test(s)) return true;
+  if (/^169\.254\./.test(s)) return true;
+  if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(s)) return true; // CGNAT
+  if (/^f[cd][0-9a-f]{2}:/i.test(s)) return true; // ULA
+  if (/^fe80:/i.test(s)) return true; // link local
+  return false;
+}
 
 export function clientIp(req) {
-  if (config.trustCf) {
-    const cf = req.headers['cf-connecting-ip'];
-    if (cf) return norm(cf);
+  const cands = [];
+  if (config.trustCf) cands.push(req.headers['cf-connecting-ip']);
+  cands.push(req.headers['x-real-ip']);
+  for (const part of String(req.headers['x-forwarded-for'] || '').split(',')) cands.push(part);
+  cands.push(req.socket?.remoteAddress);
+
+  let first = '';
+  for (const c of cands) {
+    const ip = normIp(c);
+    if (!ip) continue;
+    if (!first) first = ip;
+    if (!isPrivateIp(ip)) return ip;
   }
-  const xff = (req.headers['x-forwarded-for'] || '')
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
-  const raw = (xff.length ? xff[xff.length - 1] : '')
-    || req.headers['x-real-ip']
-    || req.socket.remoteAddress
-    || '';
-  return norm(raw);
+  return first;
 }
 
 export const ts = (d) => `<t:${Math.floor(new Date(d).getTime() / 1000)}:F>`;
