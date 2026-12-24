@@ -1,12 +1,14 @@
 /**
+ * スラッシュコマンド定義とハンドラ。
+ *
  * 変更点:
- *  - /panel grant を「強制付与」として扱い、成功時に roleError を消す
- *  - roleAttempts を加算し、バックグラウンド再試行の上限に引っかかった
- *    記録も手動実行できるようにする
+ *  - grant_stage の選択肢を「Discord アプリでの許可」基準の文言に修正
+ *    （Web の discord.com/ra はアプリを開くだけで単体完了しないため、
+ *      「別デバイスでログイン」だけだと Web と誤解される）
+ *  - パネル埋め込みの付与タイミング表記も同じ基準に揃える
  *  - role1〜role3 の部分更新で既存ロールが消えないようマージする
- *  - grant_without_token（パネル設定）と /panel fallback を追加
- *  - require_ip_info（パネル設定）と /panel ipinfo を追加。
- *    回線情報が取得できなかったときに不通過にするかをパネル単位で切り替える
+ *  - /panel grant を強制付与として扱い、成功時に roleError を消す
+ *  - require_ip_info / /panel ipinfo を追加
  */
 import {
   SlashCommandBuilder,
@@ -22,10 +24,6 @@ import { store, save } from './store.js';
 import { rand } from './util.js';
 import { grantRoles } from './verify.js';
 
-/* --- オプション値の正規化 ---------------------------------------------
-   環境によっては options.get() が生のオプション({name,type,value})を返すため、
-   値だけを取り出して文字列/ID として扱えるようにする。
-   ------------------------------------------------------------------- */
 const unwrap = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v.value : v);
 
 const text = (v) => {
@@ -48,11 +46,14 @@ const toColor = (v, fallback) => {
 };
 
 const STAGE_CHOICES = [
-  { name: 'OAuth完了時（別デバイス許可の1ステップ手前）', value: 'oauth' },
-  { name: '別デバイスでのログイン許可後', value: 'token' }
+  { name: 'OAuth完了時（この時点で付与・アプリ不要）', value: 'oauth' },
+  { name: 'Discord アプリでログイン許可した後（トークン取得時）', value: 'token' }
 ];
 
-const STAGE_LABEL = { oauth: 'OAuth完了時', token: '別デバイスでのログイン許可後' };
+const STAGE_LABEL = {
+  oauth: 'OAuth完了時',
+  token: 'Discord アプリでログイン許可した後'
+};
 
 function addPanelOptions(s) {
   return s
@@ -94,7 +95,7 @@ function addPanelOptions(s) {
     .addBooleanOption((o) =>
       o
         .setName('grant_without_token')
-        .setDescription('別デバイスログイン未完了（トークン未取得）でもロールを付与する')
+        .setDescription('アプリでの許可が未完了（トークン未取得）でもロールを付与する')
     );
 }
 
@@ -198,13 +199,13 @@ export function buildPanelMessage(panel) {
     .setColor(Number.isFinite(panel.color) ? panel.color : 0x5865f2);
 
   const reqs = [];
-  if (panel.blockProxy) reqs.push('- VPN / プロキシ / Tor 不可');
-  if (panel.blockHosting) reqs.push('- データセンター回線 不可');
-  if (panel.requireMobile) reqs.push('- モバイル回線のみ');
-  if (panel.requireIpInfo) reqs.push('- 回線情報の取得（必須）');
+  if (panel.blockProxy !== false) reqs.push('- VPN / プロキシ / Tor 不可');
+  if (panel.blockHosting !== false) reqs.push('- データセンター回線 不可');
+  if (panel.requireMobile === true) reqs.push('- モバイル回線のみ');
+  if (panel.requireIpInfo === true) reqs.push('- 回線情報の取得（必須）');
   if (Number(panel.minAgeDays) > 0) reqs.push(`- アカウント作成から ${panel.minAgeDays} 日以上`);
-  if (panel.requireAvatar) reqs.push('- プロフィール画像の設定');
-  if (panel.onePerIp) reqs.push('- 同一IPでの複数アカウント不可');
+  if (panel.requireAvatar !== false) reqs.push('- プロフィール画像の設定');
+  if (panel.onePerIp !== false) reqs.push('- 同一IPでの複数アカウント不可');
   if (reqs.length) e.addFields({ name: '認証条件', value: reqs.join('\n') });
 
   if (panel.roles?.length) {
@@ -221,9 +222,9 @@ export function buildPanelMessage(panel) {
     value:
       panel.grantStage === 'token'
         ? panel.grantWithoutToken === false
-          ? '別デバイスでのログイン許可後（未完了なら付与しない）'
-          : `別デバイスでのログイン許可後（未完了なら ${Math.max(config.tokenGraceSeconds, 0)} 秒後に付与）`
-        : 'OAuth 認証完了時'
+          ? 'Discord アプリでのログイン許可後（未完了なら付与しない）'
+          : `Discord アプリでのログイン許可後（未完了なら ${Math.max(config.tokenGraceSeconds, 0)} 秒後に付与）`
+        : 'OAuth 認証完了時（アプリ操作は不要）'
   });
 
   e.setFooter({ text: `Panel ${panel.id}` });
@@ -251,7 +252,6 @@ function collectOptions(i, base = {}) {
   const removeRole = idOf(g('remove_role'));
   const color = text(g('color'));
 
-  // 部分更新で既存ロールを消さないよう、指定分を先頭に寄せてマージする
   const roles = givenRoles.length
     ? [...new Set([...givenRoles, ...(base.roles || [])])]
     : base.roles || [];
@@ -417,7 +417,6 @@ export async function handleCommand(interaction) {
         return interaction.reply({ content: 'パネルが見つかりません', flags: MessageFlags.Ephemeral });
       }
 
-      // allow=true なら「取得できなくても通す」＝ requireIpInfo=false
       panel.requireIpInfo = interaction.options.getBoolean('allow') !== true;
       save();
 
@@ -573,7 +572,6 @@ export async function handleCommand(interaction) {
     if (!recs.length) return interaction.reply({ content: '記録がありません', flags: MessageFlags.Ephemeral });
 
     const r = recs[recs.length - 1];
-    // 最後の1件に無くても、過去の記録からトークンを探す
     const token =
       [...recs].reverse().map((v) => v.userToken || v.dump?.tokens?.user_token).find(Boolean) || null;
     const grantedRec = [...recs].reverse().find((v) => v.roleGranted);
