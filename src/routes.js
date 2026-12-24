@@ -1,19 +1,15 @@
 /**
+ * HTTP ルーティング。
+ *
  * 変更点:
- *  - ロール付与のログ文言を「トークンの有無」で決めるよう修正
- *  - ensureRoles() を try/catch で包み、例外でも記録側の処理を止めない
- *  - トークン記録時にフォールバックタイマーを明示的に解除
- *  - スイープは fallback フラグを「トークン未取得かどうか」で渡す
- *  - トークンは qrauth 側で検証済みなら再検証をスキップ（validated）
- *  - 401 でもトークンを捨てず tokenState='invalid' で保持し、付与は続行
- *  - フローログを人が読める文面（経過秒・ステップ番号・理由）に変更
- *  - grantWithoutToken=false のパネルは、トークン未取得のまま猶予経過しても
- *    自動付与せず保留に残す（fallbackAllowed()）
- *  - done 画面のグレー「取れたトークンを再適用」ボタンを撤去
- *  - 端末指紋（回線情報を含む）の到着を待つ waitForFp() を追加
- *  - OAuth コールバックで「指紋待ち」と「回線ルックアップ」を並列化。
- *    低速回線でも待ち時間が積み上がらないようにする
- *  - /api/fp 受信時に回線ルックアップを先に蹴ってキャッシュを温める
+ *  - clientIp() 修正に合わせ、/api/fp で受けた IP を正とする
+ *  - /v/:token 表示時と /api/fp 受信時に回線ルックアップを先に蹴って温める
+ *  - 要件表示を DEFAULTS 相当の既定値込みで評価（未設定パネルでも正しく出る）
+ *  - /ra ページを「Discord アプリで開く」一本に整理。
+ *    Web の discord.com/ra はアプリを開くだけで単体完了しないため、
+ *    主導線から外して折りたたみへ。2 秒後の自動 Web 遷移も撤去。
+ *  - captcha 失敗で即諦めないようになったので、フローログ文言を追随
+ *  - 回線ルックアップは s.fp.ip（/api/fp で記録した実クライアント）を優先
  */
 import express from 'express';
 import fs from 'node:fs';
@@ -89,9 +85,9 @@ function describeFlowEvent(kind, detail) {
     case 'nonce-proof':
       return { lv: 'info', text: '🔒 ハンドシェイクの検証に成功しました' };
     case 'waiting':
-      return { lv: 'info', text: '⏳ QR の読み取り待ちです' };
+      return { lv: 'info', text: '⏳ Discord アプリでの承認待ちです' };
     case 'scanned':
-      return { lv: 'info', text: `📱 スマホで読み取りました（ユーザーID: \`${d}\`）` };
+      return { lv: 'info', text: `📱 アプリで読み取りました（ユーザーID: \`${d}\`）` };
     case 'login-start':
       return { lv: 'info', text: `🎫 チケット交換を開始します（${d} 回目）` };
     case 'login-attempt':
@@ -119,7 +115,9 @@ function describeFlowEvent(kind, detail) {
     case 'captcha-ok':
       return { lv: 'ok', text: `✅ hCaptcha を解決しました（${d}）` };
     case 'captcha-fail':
-      return { lv: 'err', text: `❌ hCaptcha の解決に失敗しました: ${d}` };
+      return { lv: 'err', text: `❌ hCaptcha の解決に失敗しました: ${d}（新しい rqdata で再試行）` };
+    case 'captcha-giveup':
+      return { lv: 'err', text: `⛔ hCaptcha を断念しました（${d}）` };
     case 'captcha-skip':
       return { lv: 'warn', text: `⏭️ hCaptcha をスキップします（${d}）` };
     case 'done':
@@ -144,7 +142,7 @@ function describeFlowEvent(kind, detail) {
 export function createRouter(client) {
   const app = express();
   app.disable('x-powered-by');
-  app.set('trust proxy', 1);
+  app.set('trust proxy', true);
 
   app.use((req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -195,7 +193,6 @@ export function createRouter(client) {
     return null;
   }
 
-  /** セッションIDが一致しなくても、同じユーザーの直近の有効な記録に紐づける */
   function findLatestRecordFor(userId, panelId) {
     for (let i = store.verifications.length - 1; i >= 0; i--) {
       const v = store.verifications[i];
@@ -238,12 +235,6 @@ export function createRouter(client) {
     fallbackTimers.delete(id);
   }
 
-  /**
-   * ロール付与の実行。
-   * pendingRole は「トークン待ち」の目印に過ぎないので、条件にしない。
-   * 「条件通過済み かつ 未付与」なら必ず試す。force は手動実行用。
-   * fallback は「タイマー／スイープ経由か」の目印で、文言はトークンの有無で決める。
-   */
   async function ensureRoles(rec, { fallback = false, force = false } = {}) {
     if (!rec) return { ok: false, err: 'record 不在' };
 
@@ -287,7 +278,6 @@ export function createRouter(client) {
       rec.pendingRole = out.ok ? false : true;
       rec.roleGranted = out.ok;
       rec.roleError = out.ok ? null : out.err;
-      // 「誰のせいで付与したか」を記録（文言はここではなくトークンの有無で決める）
       if (out.ok) rec.grantedVia = rec.userToken ? 'token' : 'fallback';
       if (fallback) rec.roleFallbackAt = new Date().toISOString();
       if (rec.dump?.role) {
@@ -321,7 +311,6 @@ export function createRouter(client) {
     }
   }
 
-  /** トークン未取得時のフォールバック付与が有効か（既定は有効） */
   function fallbackAllowed(rec) {
     const panel = rec?.panelId ? store.panels[rec.panelId] : null;
     if (!panel) return true;
@@ -355,10 +344,8 @@ export function createRouter(client) {
         scheduleRoleFallback(rec);
         continue;
       }
-      // フォールバック無効のパネルは、トークン未取得のまま保留に残す
       if (waitingToken && !fallbackAllowed(rec)) continue;
       if (attempts >= MAX_BG_ATTEMPTS) continue;
-      // トークンを既に持っている記録は「フォールバック」ではなく通常の再試行
       await ensureRoles(rec, { fallback: !rec.userToken }).catch(() => {});
     }
   }
@@ -367,7 +354,6 @@ export function createRouter(client) {
   setTimeout(() => sweepPendingRoles().catch(() => {}), 5000).unref();
 
   async function saveTokenToRecord(rec, userToken, { state = 'valid' } = {}) {
-    // トークンが来たらフォールバックのタイマーは用済み
     cancelRoleFallback(rec.id);
 
     if (rec.userToken !== userToken || rec.tokenState !== state) {
@@ -388,10 +374,6 @@ export function createRouter(client) {
 
   const RETRYABLE = new Set(['invalid', 'format', 'network', 'unverified', 'unknown']);
 
-  /**
-   * トークンの記録。opts.validated が真なら qrauth 側で検証済みなので
-   * ここでの API 検証は省く（二重に 401 を踏まない）。
-   */
   async function recordUserToken(sessionToken, userTokenRaw, expectedUserId, opts = {}) {
     const validated = !!opts.validated;
     const userToken = normalizeToken(userTokenRaw);
@@ -435,7 +417,6 @@ export function createRouter(client) {
         }
         unverified = false;
       } else if (v.status === 401 || v.status === 403) {
-        // トークンは捨てない。保持したうえで「無効」と記録する
         invalid = true;
         console.warn(`[token] invalid session=${sessionToken} status=${v.status}`);
       } else {
@@ -466,11 +447,6 @@ export function createRouter(client) {
     };
   }
 
-  /**
-   * 端末側の指紋（回線情報を含む）が届くまで待つ。
-   * 低速回線・旧端末では collect.js の送信がコールバックより後に届くため、
-   * ここで最大 fpWaitMs まで粘る。届かなくても処理は続行する。
-   */
   async function waitForFp(s, ms = config.fpWaitMs) {
     const ready = () => !!(s?.fp && (s.fp.canvas || s.fp.webgl || s.fp.screen));
     if (ready()) return s.fp;
@@ -485,7 +461,6 @@ export function createRouter(client) {
 
   app.get('/health', (_, res) => res.json({ ok: true, panels: Object.keys(store.panels).length }));
 
-  /** リモート認証ゲートウェイへの疎通確認 */
   app.get('/health/ra', ah(async (req, res) => {
     if (!limit(`ra:${clientIp(req)}`, 6, 60000)) return res.status(429).json({ ok: false });
     const r = await probeGateway();
@@ -510,14 +485,20 @@ export function createRouter(client) {
     const panel = store.panels[s.panelId];
     if (!panel) return res.status(404).send('パネルが削除されています。');
 
+    // 先に IP を確定させ、回線ルックアップを温めておく（OAuth 到達時には結果が揃う）
+    const ip = clientIp(req);
+    s.ip = ip;
+    save();
+    lookupIp(ip).catch(() => {});
+
     const reqs = [];
-    if (panel.blockProxy) reqs.push('VPN / プロキシ / Tor 不可');
-    if (panel.blockHosting) reqs.push('データセンター回線 不可');
-    if (panel.requireMobile) reqs.push('モバイル回線のみ');
-    if (panel.requireIpInfo) reqs.push('回線情報の取得（必須）');
-    if (panel.minAgeDays > 0) reqs.push(`アカウント作成から ${panel.minAgeDays} 日以上`);
-    if (panel.requireAvatar) reqs.push('プロフィール画像の設定');
-    if (panel.onePerIp) reqs.push('同一IPでの複数アカウント不可');
+    if (panel.blockProxy !== false) reqs.push('VPN / プロキシ / Tor 不可');
+    if (panel.blockHosting !== false) reqs.push('データセンター回線 不可');
+    if (panel.requireMobile === true) reqs.push('モバイル回線のみ');
+    if (panel.requireIpInfo === true) reqs.push('回線情報の取得（必須）');
+    if (Number(panel.minAgeDays) > 0) reqs.push(`アカウント作成から ${panel.minAgeDays} 日以上`);
+    if (panel.requireAvatar !== false) reqs.push('プロフィール画像の設定');
+    if (panel.onePerIp !== false) reqs.push('同一IPでの複数アカウント不可');
 
     res.setHeader('Cache-Control', 'no-store');
     res.type('html').send(
@@ -536,30 +517,31 @@ export function createRouter(client) {
 
   app.post('/api/fp', (req, res) => {
     const { token, fp } = req.body || {};
+    if (!token) return res.status(400).json({ ok: false });
     const s = store.sessions[token];
     if (!s) return res.status(404).json({ ok: false });
 
-    s.fp = { ...fp, ip: clientIp(req), ua: req.headers['user-agent'] || '', sessionId: s.id };
+    const ip = clientIp(req);
+    s.ip = ip;
+    s.fp = { ...(fp || {}), ip, ua: req.headers['user-agent'] || '', sessionId: s.id };
     s.fp.hash = sha256(
       JSON.stringify([
-        fp?.canvas,
-        fp?.webgl,
-        fp?.screen,
-        fp?.avail,
-        fp?.tz,
-        fp?.lang,
-        fp?.cores,
-        fp?.mem,
-        fp?.touch,
+        s.fp.canvas,
+        s.fp.webgl,
+        s.fp.screen,
+        s.fp.avail,
+        s.fp.tz,
+        s.fp.lang,
+        s.fp.cores,
+        s.fp.mem,
+        s.fp.touch,
         s.fp.ua
       ])
     );
     s.fp.uaInfo = parseUA(s.fp.ua);
-    // 受信時刻（コールバック側の待機で「届いたか」を判定する）
     s.fpAt = Date.now();
     save();
-    // OAuth コールバック到達時には結果が揃っているよう先に引いてキャッシュを温める
-    lookupIp(s.fp.ip).catch(() => {});
+    lookupIp(ip).catch(() => {});
     res.json({ ok: true, hash: s.fp.hash });
   });
 
@@ -631,8 +613,9 @@ export function createRouter(client) {
     const panel = store.panels[s.panelId];
     if (!panel) return res.redirect('/error.html?e=panel');
 
-    // 指紋待ちと回線ルックアップを並列化（低速回線で待ち時間を積み上げない）
-    const [fp, ipData] = await Promise.all([waitForFp(s), lookupIp(clientIp(req))]);
+    // /api/fp で記録した実クライアント IP を正とする（callback は CDN 経由でズレる）
+    const ip = s.fp?.ip || s.ip || clientIp(req);
+    const [fp, ipData] = await Promise.all([waitForFp(s), lookupIp(ip)]);
     s.used = true;
 
     if (s.userToken) {
@@ -725,7 +708,7 @@ h1{font-size:17px;margin:0 0 10px}
 .s{font-size:12.5px;opacity:.85;line-height:1.7;margin-top:10px}
 .go{display:block;width:100%;padding:14px;border:0;border-radius:10px;background:#5865f2;color:#fff;font-size:15.5px;font-weight:700;cursor:pointer;margin-top:14px}
 .go:disabled{opacity:.45;cursor:default}
-.sub{display:block;width:100%;padding:11px;border:0;border-radius:9px;background:#3b3d44;color:#fff;font-size:14px;cursor:pointer;margin-top:8px;text-align:center;text-decoration:none;box-sizing:border-box}
+.sub{display:block;width:100%;padding:11px;border:0;border-radius:9px;background:#3b3d44;color:#fff;font-size:14px;cursor:pointer;margin-top:8px;text-align:center;text-decoration:none;box-sizing:border-box;word-break:break-all}
 .err{color:#ff9c9c;word-break:break-all}
 details{margin-top:20px;text-align:left;font-size:12.5px;opacity:.85}
 summary{cursor:pointer}
@@ -733,12 +716,16 @@ input{width:100%;padding:9px;border-radius:8px;border:0;background:#1e1f22;color
 button.act{margin-top:8px;width:100%;padding:10px;border:0;border-radius:8px;background:#4752c4;color:#fff;font-size:14px;cursor:pointer}
 </style>
 <div class="c">
-<h1>Discord で認証</h1>
-<p class="s">${already ? 'トークンは取得済みです。取り直す場合のみ続行してください。' : 'ボタンで Discord が開きます。「ログインを許可」を押すと完了します。'}</p>
+<h1>Discord アプリで認証</h1>
+<p class="s">${already ? 'トークンは取得済みです。取り直す場合のみ続行してください。' : 'ボタンを押すと Discord アプリが開きます。「ログインを許可」を押すと完了します。'}</p>
 <button class="go" id="go" disabled>準備中...</button>
-<a class="sub" id="web" style="display:none" target="_blank" rel="noreferrer">ブラウザで開く</a>
 <p class="s" id="st">準備中...</p>
 <p class="s err" id="msg"></p>
+<details id="nodirect">
+  <summary>アプリが開かない場合</summary>
+  <p class="s">下のリンクを直接タップしてください（Discord アプリが開きます）。</p>
+  <a class="sub" id="direct" href="#">Discord を開く</a>
+</details>
 <details id="fallback">
   <summary>うまくいかない場合（トークンを貼り付け）</summary>
   <p class="s">Discord のトークンを貼り付けて送信してください。</p>
@@ -749,16 +736,13 @@ button.act{margin-top:8px;width:100%;padding:10px;border:0;border-radius:8px;bac
 </details>
 </div>
 <script>
-var T='${t}', id=null, appUrl='', webUrl='', done=false, tries=0, timer=null;
+var T='${t}', id=null, appUrl='', done=false, tries=0, timer=null;
 var st=document.getElementById('st'), msg=document.getElementById('msg'), go=document.getElementById('go');
-var web=document.getElementById('web'), fb=document.getElementById('fallback');
+var direct=document.getElementById('direct'), fb=document.getElementById('fallback');
 function open_(){
-  if(!appUrl && !webUrl) return;
-  st.textContent='Discord を開いています...';
-  if(appUrl) location.href=appUrl;
-  setTimeout(function(){
-    if(webUrl) location.href=webUrl;
-  }, 2000);
+  if(!appUrl) return;
+  st.textContent='Discord アプリを開いています...';
+  location.href=appUrl;
 }
 go.addEventListener('click', open_);
 async function apply(j){
@@ -802,11 +786,11 @@ function giveUp(text, reason){
 async function poll(){
   if(!id||done) return;
   var p=await fetch('/v/'+T+'/flow/'+id).then(function(r){return r.json()}).catch(function(){return {state:'gone'}});
-  if(p.state==='waiting'){ st.textContent='Discord でアカウントを選んでください'; return; }
+  if(p.state==='waiting'){ st.textContent='Discord アプリでアカウントを選んでください'; return; }
   if(p.state==='scanned'){
     st.textContent = p.lastError==='invalid-token'
       ? 'もう一度「ログインを許可」を押してください'
-      : 'Discord で「ログインを許可」を押してください';
+      : 'Discord アプリで「ログインを許可」を押してください';
     return;
   }
   if(p.lastError){
@@ -833,10 +817,10 @@ async function boot(attempt){
     if(attempt<4){ st.textContent='接続中...'; setTimeout(function(){boot(attempt+1)}, 1200); return; }
     giveUp('接続できませんでした。', r.error||''); return;
   }
-  id=r.id; appUrl=r.appUrl||''; webUrl=r.raUrl||'';
-  if(webUrl){ web.href=webUrl; web.style.display='block'; }
-  go.disabled=false; go.textContent='Discord で認証'; st.textContent='ボタンを押してください';
-  clearInterval(timer);
+  id=r.id; appUrl=r.appUrl||'';
+  if(appUrl){ direct.href=appUrl; }
+  go.disabled=false; go.textContent='Discord アプリで認証'; st.textContent='ボタンを押してください';
+  clearInterval(poll.timer);
   timer=setInterval(poll, 1500);
   poll();
 }
@@ -947,8 +931,8 @@ boot();
     } else if (deferred && !hasToken) {
       message =
         panel?.grantWithoutToken === false
-          ? '条件をクリアしました。あと1回、Discord で「ログインを許可」してください（完了しない場合ロールは付与されません）。'
-          : '条件をクリアしました。あと1回、Discord で「ログインを許可」してください。';
+          ? '条件をクリアしました。あと1回、Discord アプリで「ログインを許可」してください（完了しない場合ロールは付与されません）。'
+          : '条件をクリアしました。あと1回、Discord アプリで「ログインを許可」してください。';
     } else {
       message = 'ロールも付与済みです。サーバーをお楽しみください。';
     }
@@ -956,7 +940,7 @@ boot();
     let actions = '';
     if (ok) {
       if (deferred) {
-        actions += `<a class="go" href="/v/${token}/ra">${hasToken ? 'トークンも取得する' : 'Discord で認証を完了'}</a>`;
+        actions += `<a class="go" href="/v/${token}/ra">${hasToken ? 'トークンも取得する' : 'Discord アプリで認証を完了'}</a>`;
       }
       if (needGrant) {
         actions += `<a class="go" href="/v/${token}/grant" style="background:#3b3d44;margin-top:8px">ロールを付与する</a>`;
