@@ -1,13 +1,12 @@
 /**
  * HTTP ルーティング。
  *
- * 変更点:
  *  - クライアント IP は pickClientIp()。ヘッダが全滅したらブラウザ申告の
  *    pubip に落ちる（nginx のヘッダ設定漏れでも回線情報が取れる）
- *  - /health/ip を追加。ヘッダ候補と採用 IP・ルックアップ結果をその場で確認できる
- *  - /ra の認証ボタンを実アンカー化。discord:// を合成クリックし、
- *    反応がなければ discord.com/ra の直リンクを出す
- *  - 要件表示を既定値込みで評価
+ *  - /health/ip と /health/net を追加。ヘッダ・採用 IP・各 API の到達性を確認できる
+ *  - /ra の認証ボタンは実アンカーを合成クリック。discord:// を主、
+ *    discord.com/ra を「開かない場合」の直リンクに置く
+ *  - 要件表示は既定値込みで評価
  */
 import express from 'express';
 import fs from 'node:fs';
@@ -30,6 +29,7 @@ import {
   tokenUserId
 } from './util.js';
 import { lookupIp } from './ip.js';
+import { probeAll } from './net.js';
 import { authorizeUrl, exchangeCode, apiWith } from './oauth.js';
 import { complete, grantRoles, publishToken } from './verify.js';
 import { startFlow, getFlow, gcFlows, probeGateway, verifyToken } from './qrauth.js';
@@ -484,6 +484,16 @@ export function createRouter(client) {
     });
   }));
 
+  /** 外向き到達性の診断。どれが死んでいるかを一覧で返す */
+  app.get('/health/net', ah(async (req, res) => {
+    if (!limit(`net:${clientIp(req)}`, 6, 60000)) return res.status(429).json({ ok: false });
+    const results = await probeAll({
+      captchaKey: config.captchaKey,
+      captchaBase: config.captchaBase
+    });
+    res.json({ node: process.version, results });
+  }));
+
   app.get('/health/ra', ah(async (req, res) => {
     if (!limit(`ra:${clientIp(req)}`, 6, 60000)) return res.status(429).json({ ok: false });
     const r = await probeGateway();
@@ -543,7 +553,6 @@ export function createRouter(client) {
     const s = store.sessions[token];
     if (!s) return res.status(404).json({ ok: false });
 
-    // ヘッダが private / 欠落ならブラウザ申告の pubip を採用する
     const ip = pickClientIp(req, fp?.pubip);
     s.ip = ip;
     s.fp = { ...(fp || {}), ip, ua: req.headers['user-agent'] || '', sessionId: s.id };
