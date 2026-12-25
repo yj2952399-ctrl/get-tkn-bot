@@ -1,8 +1,8 @@
 /**
  * 起動時に外向き到達性を検査してログに出す。
- * IPv6 しか返らない / 外向きが塞がれている場合は、ここで即分かる。
+ * 全滅していれば [net] 行が NG で並ぶので、原因が即分かる。
  */
-import { probeAll } from './net.js'; // 必ず最初に読む（dns / dispatcher の設定）
+import { probeAll } from './ip.js';
 import {
   Client,
   GatewayIntentBits,
