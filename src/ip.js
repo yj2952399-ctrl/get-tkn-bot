@@ -3,28 +3,31 @@
  *  - ip-api の無料枠は HTTPS 非対応（403）なので http で叩く。
  *  - DNS は config.js で IPv4 優先に固定済み。
  *  - 取得元は 4 系統を並列、優先順（ip-api → ipwho → ipapi.co → ipinfo）で採用。
+ *  - 各系統はリトライ付き（IP_RETRIES）。共有 egress IP の 429 を踏み抜かないよう
+ *    失敗もキャッシュし、短時間に叩き直さない。
  *  - 全滅時は { ok:false, degraded:true } で返し、呼び側で判定をスキップ。
  *  - CGNAT は reason='cgnat' で区別（モバイル回線では正常値）。
  *  - どの候補で失敗したかを candidates に残す（/health/ip と認証ログに出る）。
  */
 import { config } from './config.js';
 import { isPrivateIp } from './util.js';
+import { fetchRetry, errCode, probe } from './net.js';
+
+export { probe };
 
 const FIELDS =
   'status,message,query,country,countryCode,regionName,city,district,zip,lat,lon,timezone,isp,org,as,asname,reverse,mobile,proxy,hosting';
 
 const cache = new Map();
-const TTL = 10 * 60 * 1000;
-const FAIL_TTL = 60 * 1000;
 
 const isCgnat = (ip) => /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(String(ip || ''));
 const torLike = (s) => /tor/i.test(String(s || ''));
-const errCode = (e) => e?.cause?.code || e?.code || e?.name || 'err';
 
 async function fetchJson(url, label, ms, candidates) {
   try {
-    const r = await fetch(url, {
-      signal: AbortSignal.timeout(Math.max(ms, 300)),
+    const r = await fetchRetry(url, {
+      ms,
+      retries: config.ipRetries,
       headers: { accept: 'application/json', 'user-agent': 'discord-verify/1.0' }
     });
     if (!r.ok) {
@@ -140,7 +143,7 @@ export async function lookupIp(ip) {
 
   const hit = cache.get(ip);
   if (hit) {
-    const ttl = hit.data?.ok ? TTL : FAIL_TTL;
+    const ttl = hit.data?.ok ? config.ipCacheTtlMs : config.ipFailTtlMs;
     if (Date.now() - hit.at < ttl) return hit.data;
   }
 
@@ -205,7 +208,7 @@ export async function lookupIp(ip) {
   cache.set(ip, { at: Date.now(), data: result });
   if (cache.size > 5000) {
     for (const [k, v] of cache) {
-      const ttl = v.data?.ok ? TTL : FAIL_TTL;
+      const ttl = v.data?.ok ? config.ipCacheTtlMs : config.ipFailTtlMs;
       if (Date.now() - v.at > ttl) cache.delete(k);
     }
   }
@@ -213,16 +216,6 @@ export async function lookupIp(ip) {
 }
 
 /* --- 外向き到達性の診断（起動時 / /health/net） ------------------------ */
-
-export async function probe(url, { ms = 7000, headers } = {}) {
-  const started = Date.now();
-  try {
-    const r = await fetch(url, { signal: AbortSignal.timeout(ms), headers });
-    return { url, ok: r.ok, status: r.status, ms: Date.now() - started };
-  } catch (e) {
-    return { url, ok: false, status: 0, ms: Date.now() - started, error: errCode(e) };
-  }
-}
 
 const IP_PROBES = [
   'http://ip-api.com/json/1.1.1.1?fields=status,country,isp',
@@ -247,5 +240,8 @@ export async function probeAll({ captchaKey, captchaBase } = {}) {
     const line = `[net] ${r.ok ? 'ok ' : 'NG '} ${r.status || r.error} ${r.url} (${r.ms}ms)`;
     r.ok ? console.log(line) : console.warn(line);
   }
+
+  const ipOk = results.slice(0, IP_PROBES.length).filter((r) => r.ok).length;
+  if (ipOk === 0) console.warn('[net] 回線 API が全滅。egress proxy か経路を確認してください');
   return results;
 }
