@@ -1,7 +1,4 @@
-/**
- * 起動時に外向き到達性を検査してログに出す。
- * 全滅していれば [net] 行が NG で並ぶので、原因が即分かる。
- */
+import './net.js'; // 必ず最初。egress proxy をグローバルに張ってから他を読み込む
 import { probeAll } from './ip.js';
 import {
   Client,
@@ -52,7 +49,7 @@ client.once(Events.ClientReady, async () => {
   if (config.captchaProvider === 'nonecap' && config.captchaKey) {
     const pf = await nonecapPreflight({ force: true }).catch((e) => ({ ok: false, error: e.message }));
     if (pf.ok) console.log(`[nonecap] 到達 ok / 残高 ${pf.balance ?? '?'}`);
-    else console.warn(`[nonecap] 到達 NG: ${pf.error}`);
+    else console.warn(`[nonecap] 到達 NG: ${pf.error}（preflight は非致命なので送信は試行されます）`);
   }
 });
 
