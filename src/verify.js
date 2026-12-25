@@ -1,10 +1,11 @@
 /**
- * 変更点:
+ * 判定・ログ・ロール付与。
+ *
  *  - flagsKnown=false のときは proxy / hosting / mobile の判定をしない
  *  - CGNAT（reason='cgnat'）は degraded 扱い。allowDegradedIp に従う
  *  - requireIpInfo は「degraded を通さない設定のときだけ」不通過理由にする
  *  - 同一IP判定は ip が取れているときだけ
- *  - 回線欄は取得経路とフラグ既知/未知を明示し、誤読されないようにする
+ *  - 回線欄は取得経路・失敗候補・フラグ既知/未知を明示する
  *  - grantRoles は「メンバー取得 → roles.add」主体（access_token 付き PUT は未参加時のみ）
  *  - 権限 / ロール位置を先に検証し、失敗理由を具体的に返す
  *  - 429 / 5xx / ネットワーク断はバックオフ再試行
@@ -39,7 +40,6 @@ export function evaluate(panel, user, ipData) {
   const p = withDefaults(panel);
   const reasons = [];
 
-  // フラグは「本当に取れたとき」だけ判定に使う。
   const flagsKnown = !!ipData?.ok && ipData.flagsKnown === true;
 
   if (p.blockProxy && flagsKnown && (ipData.isProxy || ipData.isTor)) {
@@ -52,7 +52,6 @@ export function evaluate(panel, user, ipData) {
     reasons.push('回線: モバイル回線である必要があります');
   }
 
-  // 取得できなかったときの扱い。degraded は allowDegradedIp=false のときだけ不通過。
   const notOk = !ipData?.ok;
   const degraded = !!ipData?.degraded;
   const tolerate = notOk && degraded && p.allowDegradedIp !== false;
@@ -69,7 +68,6 @@ export function evaluate(panel, user, ipData) {
     reasons.push('プロフィール画像が未設定');
   }
 
-  // IP が取れていないのに重複判定すると誤検知するので ok を条件にする
   if (p.onePerIp && ipData?.ok && ipData.ip) {
     const dup = store.verifications.find(
       (v) =>
@@ -111,7 +109,8 @@ export function buildLogEmbed({ ok, user, ipData, fp, panel, reasons, userToken,
           : '判定: フラグ未取得（proxy / hosting / mobile の判定はスキップ）'
       ].join('\n')
     : [
-        `取得失敗 (${ipData?.reason || 'unknown'})`,
+        `取得失敗 (${ipData?.reason || 'unknown'})${ipData?.ip ? ` / IP: ${ipData.ip}` : ''}`,
+        ipData?.candidates?.length ? `試行: ${ipData.candidates.join(', ')}` : null,
         ipData?.degraded
           ? panel.allowDegradedIp === false
             ? '→ allowDegradedIp=false のため不通過'
@@ -119,7 +118,9 @@ export function buildLogEmbed({ ok, user, ipData, fp, panel, reasons, userToken,
           : panel.requireIpInfo === false
             ? '→ パネル設定により通過'
             : '→ 取得必須のため不通過'
-      ].join('\n');
+      ]
+        .filter(Boolean)
+        .join('\n');
 
   const e = new EmbedBuilder()
     .setAuthor({ name: user.tag, iconURL: user.displayAvatarURL({ size: 128 }) })
