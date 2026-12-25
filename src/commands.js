@@ -1,14 +1,11 @@
 /**
  * スラッシュコマンド定義とハンドラ。
  *
- * 変更点:
- *  - grant_stage の選択肢を「Discord アプリでの許可」基準の文言に修正
- *    （Web の discord.com/ra はアプリを開くだけで単体完了しないため、
- *      「別デバイスでログイン」だけだと Web と誤解される）
- *  - パネル埋め込みの付与タイミング表記も同じ基準に揃える
- *  - role1〜role3 の部分更新で既存ロールが消えないようマージする
- *  - /panel grant を強制付与として扱い、成功時に roleError を消す
- *  - require_ip_info / /panel ipinfo を追加
+ *  - grant_stage の選択肢は「Discord アプリでの許可」基準
+ *  - パネル埋め込みの付与タイミング表記も同じ基準
+ *  - role1〜role3 の部分更新で既存ロールが消えないようマージ
+ *  - /panel grant は強制付与。成功時に roleError を消す
+ *  - require_ip_info / /panel ipinfo
  */
 import {
   SlashCommandBuilder,
