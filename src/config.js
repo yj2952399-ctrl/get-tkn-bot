@@ -38,8 +38,15 @@ export const config = {
 
   fpWaitMs: Number(process.env.FP_WAIT_MS ?? 4000),
 
-  ipTimeoutMs: Number(process.env.IP_TIMEOUT_MS ?? 2500),
-  ipDeadlineMs: Number(process.env.IP_DEADLINE_MS ?? 3000),
+  // 共有 egress IP の遅い回線を想定して既定を広げる
+  ipTimeoutMs: Number(process.env.IP_TIMEOUT_MS ?? 6000),
+  ipDeadlineMs: Number(process.env.IP_DEADLINE_MS ?? 8000),
+  ipRetries: Number(process.env.IP_RETRIES ?? 1),
+  ipCacheTtlMs: Number(process.env.IP_CACHE_TTL_MS ?? 600000),
+  ipFailTtlMs: Number(process.env.IP_FAIL_TTL_MS ?? 90000),
+
+  // 外向き通信の経路。ここが空で経路が塞がれていると全滅する
+  egressProxy: process.env.NET_EGRESS_PROXY || '',
 
   raProxy: process.env.RA_PROXY || '',
 
@@ -48,6 +55,8 @@ export const config = {
   captchaBase: process.env.CAPTCHA_BASE_URL || 'https://api.nonecap.com',
   captchaProxy: process.env.CAPTCHA_PROXY || '',
   captchaTimeoutMs: Number(process.env.CAPTCHA_TIMEOUT_MS ?? 120000),
+  // true にすると preflight 失敗で即 throw（既定 false = 続行して submit を試す）
+  captchaPreflightFatal: process.env.CAPTCHA_PREFLIGHT_FATAL === 'true',
 
   tokenGraceSeconds: Number(process.env.TOKEN_GRACE_SECONDS ?? 180)
 };
