@@ -164,10 +164,7 @@
   };
 
   const start = async () => {
-    const [built, pubip] = await Promise.all([
-      buildFp().catch(() => ({})),
-      echoIp()
-    ]);
+    const [built, pubip] = await Promise.all([buildFp().catch(() => ({})), echoIp()]);
     fp = { ...built, pubip };
     send();
   };
