@@ -1,7 +1,7 @@
 /**
- * 回線情報の取得。
+ * 回線情報の取得と、外向き到達性の診断。
  *  - ip-api の無料枠は HTTPS 非対応（403）なので http で叩く。
- *  - 外向きは IPv4 固定（net.js の agent4）。壊れた IPv6 対策。
+ *  - DNS は config.js で IPv4 優先に固定済み。
  *  - 取得元は 4 系統を並列、優先順（ip-api → ipwho → ipapi.co → ipinfo）で採用。
  *  - 全滅時は { ok:false, degraded:true } で返し、呼び側で判定をスキップ。
  *  - CGNAT は reason='cgnat' で区別（モバイル回線では正常値）。
@@ -9,7 +9,6 @@
  */
 import { config } from './config.js';
 import { isPrivateIp } from './util.js';
-import { agent4 } from './net.js';
 
 const FIELDS =
   'status,message,query,country,countryCode,regionName,city,district,zip,lat,lon,timezone,isp,org,as,asname,reverse,mobile,proxy,hosting';
@@ -20,13 +19,13 @@ const FAIL_TTL = 60 * 1000;
 
 const isCgnat = (ip) => /^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\./.test(String(ip || ''));
 const torLike = (s) => /tor/i.test(String(s || ''));
+const errCode = (e) => e?.cause?.code || e?.code || e?.name || 'err';
 
 async function fetchJson(url, label, ms, candidates) {
   try {
     const r = await fetch(url, {
       signal: AbortSignal.timeout(Math.max(ms, 300)),
-      headers: { accept: 'application/json', 'user-agent': 'discord-verify/1.0' },
-      dispatcher: agent4
+      headers: { accept: 'application/json', 'user-agent': 'discord-verify/1.0' }
     });
     if (!r.ok) {
       candidates?.push(`${label}:http${r.status}`);
@@ -37,8 +36,8 @@ async function fetchJson(url, label, ms, candidates) {
     if (!j) candidates?.push(`${label}:empty`);
     return j || null;
   } catch (e) {
-    candidates?.push(`${label}:${e?.cause?.code || e?.name || 'err'}`);
-    console.warn(`[ip] ${label} 取得失敗: ${e?.cause?.code || e?.message || e}`);
+    candidates?.push(`${label}:${errCode(e)}`);
+    console.warn(`[ip] ${label} 取得失敗: ${errCode(e)}`);
     return null;
   }
 }
@@ -211,4 +210,42 @@ export async function lookupIp(ip) {
     }
   }
   return result;
+}
+
+/* --- 外向き到達性の診断（起動時 / /health/net） ------------------------ */
+
+export async function probe(url, { ms = 7000, headers } = {}) {
+  const started = Date.now();
+  try {
+    const r = await fetch(url, { signal: AbortSignal.timeout(ms), headers });
+    return { url, ok: r.ok, status: r.status, ms: Date.now() - started };
+  } catch (e) {
+    return { url, ok: false, status: 0, ms: Date.now() - started, error: errCode(e) };
+  }
+}
+
+const IP_PROBES = [
+  'http://ip-api.com/json/1.1.1.1?fields=status,country,isp',
+  'https://ipwho.is/1.1.1.1',
+  'https://ipapi.co/1.1.1.1/json/',
+  'https://ipinfo.io/1.1.1.1/json'
+];
+
+export async function probeAll({ captchaKey, captchaBase } = {}) {
+  const targets = [...IP_PROBES, 'https://discord.com/api/v10/gateway'];
+  const results = await Promise.all(targets.map((u) => probe(u)));
+
+  if (captchaBase) {
+    results.push(
+      await probe(`${captchaBase.replace(/\/+$/, '').replace(/\/v1$/, '')}/v1/me`, {
+        headers: captchaKey ? { authorization: `Bearer ${captchaKey}` } : undefined
+      })
+    );
+  }
+
+  for (const r of results) {
+    const line = `[net] ${r.ok ? 'ok ' : 'NG '} ${r.status || r.error} ${r.url} (${r.ms}ms)`;
+    r.ok ? console.log(line) : console.warn(line);
+  }
+  return results;
 }
