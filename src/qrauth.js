@@ -1,16 +1,15 @@
 /**
  * リモート認証（別デバイス承認）フロー。
  *
- * 変更点:
- *  - solveHcaptcha の戻り値が { token, respKey } になったので追随
+ *  - solveHcaptcha の戻り値は { token, respKey }
  *  - captcha 解決失敗で即 return せず、MAX_CAPTCHA_SOLVES まで粘る
  *    （次の 400 で新しい rqdata が来るので、そこで解き直す）
- *  - pageurl を https://discord.com/login に変更（sitekey が載る実ページ）
+ *  - pageurl は https://discord.com/login（sitekey が載る実ページ）
  *  - 取得トークンはログイン時と同じコンテキスト（x-fingerprint / クッキー）で検証
  *  - 401 は反映待ちがあるのでバックオフして再確認、それでも駄目なら再承認待ちへ
  *  - captcha は rqtoken だけ保持し、rqdata / captcha_session_id は毎回の 400 で更新
  *  - 429 は retry-after を待って同一 ticket で粘る
- *  - 失敗理由を lastLoginError に保持し、イベント詳細を厚くする
+ *  - RA_PROXY 設定時は WS もログイン POST もプロキシ経由
  */
 import crypto from 'node:crypto';
 import WebSocket from 'ws';
@@ -361,8 +360,6 @@ export async function startFlow({ onDone, onEvent } = {}) {
         flow.lastLoginError = 'captcha';
         emit('login-fail', `400 captcha-required (solve=${solves})`);
 
-        // rqtoken は最初の 400 でしか来ないので保持して使い回す。
-        // rqdata / captcha_session_id は毎回の応答で更新する。
         const rqtoken = j.captcha_rqtoken || captcha?.captcha_rqtoken || null;
         if (j.captcha_rqdata) flow.captchaRqdata = j.captcha_rqdata;
         if (j.captcha_session_id) flow.captchaSessionId = j.captcha_session_id;
@@ -377,7 +374,6 @@ export async function startFlow({ onDone, onEvent } = {}) {
         }
         solves++;
 
-        // 解いている間にタイマーが切れないように延長
         arm(LOGIN_BUDGET + config.captchaTimeoutMs + 15000);
         emit('captcha-start', `${config.captchaProvider} #${solves}/${MAX_CAPTCHA_SOLVES}`);
 
