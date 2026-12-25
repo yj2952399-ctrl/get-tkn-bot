@@ -3,10 +3,9 @@
  *
  *  - クライアント IP は pickClientIp()。ヘッダが全滅したらブラウザ申告の
  *    pubip に落ちる（nginx のヘッダ設定漏れでも回線情報が取れる）
- *  - /health/ip と /health/net を追加。ヘッダ・採用 IP・各 API の到達性を確認できる
+ *  - /health/ip と /health/net でヘッダ・採用 IP・各 API の到達性を確認できる
  *  - /ra の認証ボタンは実アンカーを合成クリック。discord:// を主、
  *    discord.com/ra を「開かない場合」の直リンクに置く
- *  - 要件表示は既定値込みで評価
  */
 import express from 'express';
 import fs from 'node:fs';
@@ -28,8 +27,7 @@ import {
   normalizeToken,
   tokenUserId
 } from './util.js';
-import { lookupIp } from './ip.js';
-import { probeAll } from './net.js';
+import { lookupIp, probeAll } from './ip.js';
 import { authorizeUrl, exchangeCode, apiWith } from './oauth.js';
 import { complete, grantRoles, publishToken } from './verify.js';
 import { startFlow, getFlow, gcFlows, probeGateway, verifyToken } from './qrauth.js';
@@ -460,7 +458,6 @@ export function createRouter(client) {
 
   app.get('/health', (_, res) => res.json({ ok: true, panels: Object.keys(store.panels).length }));
 
-  /** 回線情報の診断。ヘッダ候補と採用 IP、ルックアップ結果をそのまま返す */
   app.get('/health/ip', ah(async (req, res) => {
     if (!limit(`hip:${clientIp(req)}`, 10, 60000)) return res.status(429).json({ ok: false });
     const raw = ipCandidates(req);
@@ -484,7 +481,6 @@ export function createRouter(client) {
     });
   }));
 
-  /** 外向き到達性の診断。どれが死んでいるかを一覧で返す */
   app.get('/health/net', ah(async (req, res) => {
     if (!limit(`net:${clientIp(req)}`, 6, 60000)) return res.status(429).json({ ok: false });
     const results = await probeAll({
@@ -771,7 +767,6 @@ var st=document.getElementById('st'), msg=document.getElementById('msg'), go=doc
 var direct=document.getElementById('direct'), alt=document.getElementById('alt'), fb=document.getElementById('fallback');
 
 // カスタムスキームは実アンカーを合成クリックするのが最も通る。
-// location.href 代入は iOS Safari で非同期後に無効化されやすい。
 function fire(url){
   var a=document.createElement('a');
   a.href=url; a.rel='noreferrer';
