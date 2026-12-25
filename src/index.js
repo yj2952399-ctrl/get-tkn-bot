@@ -1,7 +1,8 @@
 /**
- * 変更点: 起動時にリモート認証ゲートウェイへの疎通確認を行い、
- * 失敗していればコンソールに警告を出す（原因切り分け用）。
+ * 起動時に外向き到達性を検査してログに出す。
+ * IPv6 しか返らない / 外向きが塞がれている場合は、ここで即分かる。
  */
+import { probeAll } from './net.js'; // 必ず最初に読む（dns / dispatcher の設定）
 import {
   Client,
   GatewayIntentBits,
@@ -16,6 +17,7 @@ import { createRouter } from './routes.js';
 import { store, save, gcSessions, trimVerifications } from './store.js';
 import { rand } from './util.js';
 import { probeGateway } from './qrauth.js';
+import { nonecapPreflight } from './captcha.js';
 
 const client = new Client({
   intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildMembers]
@@ -37,12 +39,20 @@ client.once(Events.ClientReady, async () => {
     console.error('[commands] registration failed', e);
   }
 
+  await probeAll({ captchaKey: config.captchaKey, captchaBase: config.captchaBase }).catch(() => {});
+
   const probe = await probeGateway().catch((e) => ({ ok: false, step: 'throw', error: String(e) }));
   if (probe.ok) {
     console.log(`[ra] gateway ok (${probe.step}, ${probe.ms}ms)`);
   } else {
     console.warn(`[ra] gateway NG step=${probe.step} status=${probe.status ?? '-'} ${probe.error || probe.body || ''}`);
     console.warn('[ra] トークン取得が全滅する場合は、この行の step を見て原因を切り分けてください');
+  }
+
+  if (config.captchaProvider === 'nonecap' && config.captchaKey) {
+    const pf = await nonecapPreflight({ force: true }).catch((e) => ({ ok: false, error: e.message }));
+    if (pf.ok) console.log(`[nonecap] 到達 ok / 残高 ${pf.balance ?? '?'}`);
+    else console.warn(`[nonecap] 到達 NG: ${pf.error}`);
   }
 });
 
