@@ -1,19 +1,15 @@
 /**
  * hCaptcha ソルバー。プロバイダは 2captcha / capsolver / yescaptcha / nonecap。
  *
- * 変更点:
- *  - 外向きは IPv4 固定（net.js の agent4）。IPv6 張り付きで solve が
- *    1 件も作られない事象を潰す
+ *  - DNS は config.js で IPv4 優先（IPv6 張り付きで solve が作られない事象の対策）
  *  - CAPTCHA_BASE_URL に /v1 まで含まれていても二重化しない
- *  - 送信前に /v1/me でプリフライト（キー・scope・送信元IP・到達性を確定）。
- *    ここで落ちれば solve を作らずに具体的な理由を返す
+ *  - 送信前に /v1/me でプリフライト（キー・scope・送信元IP・到達性を確定）
  *  - エラーは code / param / request_id / 例外コードを必ず載せる
  *  - proxy は private / localhost を送らない。proxy 起因の 422 は外して再送
  *  - 戻り値は { token, respKey }
  */
 import { config } from './config.js';
 import { isPrivateIp } from './util.js';
-import { agent4 } from './net.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const errCode = (e) => e?.cause?.code || e?.code || e?.name || String(e?.message || e);
@@ -39,8 +35,7 @@ export async function nonecapPreflight({ force = false } = {}) {
     try {
       r = await fetch(`${baseUrl()}/v1/me`, {
         headers: { authorization: `Bearer ${config.captchaKey}` },
-        signal: AbortSignal.timeout(8000),
-        dispatcher: agent4
+        signal: AbortSignal.timeout(8000)
       });
     } catch (e) {
       return { ok: false, error: `到達不可 (${errCode(e)})`, status: 0 };
@@ -109,11 +104,9 @@ async function twoCaptcha({ sitekey, pageurl, rqdata, userAgent, timeout }) {
   if (userAgent) p.set('useragent', userAgent);
   if (rqdata) p.set('data', rqdata);
 
-  const created = await fetch('https://2captcha.com/in.php', {
-    method: 'POST',
-    body: p,
-    dispatcher: agent4
-  }).then((r) => r.json());
+  const created = await fetch('https://2captcha.com/in.php', { method: 'POST', body: p }).then((r) =>
+    r.json()
+  );
   if (created.status !== 1) throw new Error(`2captcha in: ${created.request}`);
 
   const id = created.request;
@@ -121,8 +114,7 @@ async function twoCaptcha({ sitekey, pageurl, rqdata, userAgent, timeout }) {
   while (Date.now() < until) {
     await sleep(5000);
     const j = await fetch(
-      `https://2captcha.com/res.php?key=${encodeURIComponent(config.captchaKey)}&action=get&id=${id}&json=1`,
-      { dispatcher: agent4 }
+      `https://2captcha.com/res.php?key=${encodeURIComponent(config.captchaKey)}&action=get&id=${id}&json=1`
     ).then((r) => r.json());
     if (j.status === 1) return { token: j.request, respKey: null };
     if (j.request !== 'CAPCHA_NOT_READY') throw new Error(`2captcha res: ${j.request}`);
@@ -142,8 +134,7 @@ async function taskProvider(base, taskType, rqdataStyle, { sitekey, pageurl, rqd
     fetch(`${base}${path}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ clientKey: config.captchaKey, ...body }),
-      dispatcher: agent4
+      body: JSON.stringify({ clientKey: config.captchaKey, ...body })
     }).then((r) => r.json());
 
   const c = await post('/createTask', { task });
@@ -222,8 +213,7 @@ async function noneCap({ sitekey, pageurl, rqdata, userAgent, timeout }) {
           method: 'POST',
           headers,
           body: JSON.stringify(bodyFor(proxy)),
-          signal: AbortSignal.timeout(Math.max(left(), 15000)),
-          dispatcher: agent4
+          signal: AbortSignal.timeout(Math.max(left(), 15000))
         });
       } catch (e) {
         if (i === 3) throw new Error(`nonecap submit 到達不可 (${errCode(e)})`);
@@ -256,21 +246,14 @@ async function noneCap({ sitekey, pageurl, rqdata, userAgent, timeout }) {
 
   while (solve.status === 'pending' || solve.status === 'solving') {
     if (Date.now() >= deadline) {
-      fetch(`${base}/v1/solves/${solve.id}`, {
-        method: 'DELETE',
-        headers,
-        dispatcher: agent4
-      }).catch(() => {});
+      fetch(`${base}/v1/solves/${solve.id}`, { method: 'DELETE', headers }).catch(() => {});
       throw new Error(`nonecap timeout (${solve.status})`);
     }
     await sleep(Math.min(2000, left() || 1));
 
     let res;
     try {
-      res = await fetch(`${base}/v1/solves/${solve.id}?wait=${waitParam(20)}`, {
-        headers,
-        dispatcher: agent4
-      });
+      res = await fetch(`${base}/v1/solves/${solve.id}?wait=${waitParam(20)}`, { headers });
     } catch (e) {
       if (Date.now() >= deadline) throw new Error(`nonecap poll 到達不可 (${errCode(e)})`);
       continue;
