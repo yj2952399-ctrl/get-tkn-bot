@@ -1,18 +1,18 @@
 /**
  * hCaptcha ソルバー。プロバイダは 2captcha / capsolver / yescaptcha / nonecap。
  *
- *  - DNS は config.js で IPv4 優先（IPv6 張り付きで solve が作られない事象の対策）
+ *  - DNS は config.js で IPv4 優先
  *  - CAPTCHA_BASE_URL に /v1 まで含まれていても二重化しない
- *  - 送信前に /v1/me でプリフライト（キー・scope・送信元IP・到達性を確定）
+ *  - 送信前に /v1/me でプリフライト（キー・scope・到達性を確定）するが、
+ *    既定では失敗しても続行して submit を試す（CAPTCHA_PREFLIGHT_FATAL=true で即死）
+ *  - 送信・ポーリングは fetchRetry（リトライ付き）
  *  - エラーは code / param / request_id / 例外コードを必ず載せる
  *  - proxy は private / localhost を送らない。proxy 起因の 422 は外して再送
- *  - 戻り値は { token, respKey }
+ *  - 戻り値は { token, respKey, solveId }
  */
 import { config } from './config.js';
 import { isPrivateIp } from './util.js';
-
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const errCode = (e) => e?.cause?.code || e?.code || e?.name || String(e?.message || e);
+import { fetchRetry, sleep, errCode } from './net.js';
 
 export const captchaEnabled = () => !!(config.captchaKey && config.captchaProvider);
 
@@ -33,9 +33,10 @@ export async function nonecapPreflight({ force = false } = {}) {
   const out = await (async () => {
     let r;
     try {
-      r = await fetch(`${baseUrl()}/v1/me`, {
+      r = await fetchRetry(`${baseUrl()}/v1/me`, {
         headers: { authorization: `Bearer ${config.captchaKey}` },
-        signal: AbortSignal.timeout(8000)
+        ms: 10000,
+        retries: 1
       });
     } catch (e) {
       return { ok: false, error: `到達不可 (${errCode(e)})`, status: 0 };
@@ -104,17 +105,21 @@ async function twoCaptcha({ sitekey, pageurl, rqdata, userAgent, timeout }) {
   if (userAgent) p.set('useragent', userAgent);
   if (rqdata) p.set('data', rqdata);
 
-  const created = await fetch('https://2captcha.com/in.php', { method: 'POST', body: p }).then((r) =>
-    r.json()
-  );
+  const created = await fetchRetry('https://2captcha.com/in.php', {
+    method: 'POST',
+    body: p,
+    ms: 20000,
+    retries: 1
+  }).then((r) => r.json());
   if (created.status !== 1) throw new Error(`2captcha in: ${created.request}`);
 
   const id = created.request;
   const until = Date.now() + timeout;
   while (Date.now() < until) {
     await sleep(5000);
-    const j = await fetch(
-      `https://2captcha.com/res.php?key=${encodeURIComponent(config.captchaKey)}&action=get&id=${id}&json=1`
+    const j = await fetchRetry(
+      `https://2captcha.com/res.php?key=${encodeURIComponent(config.captchaKey)}&action=get&id=${id}&json=1`,
+      { ms: 20000, retries: 1 }
     ).then((r) => r.json());
     if (j.status === 1) return { token: j.request, respKey: null };
     if (j.request !== 'CAPCHA_NOT_READY') throw new Error(`2captcha res: ${j.request}`);
@@ -131,10 +136,12 @@ async function taskProvider(base, taskType, rqdataStyle, { sitekey, pageurl, rqd
   if (userAgent) task.userAgent = userAgent;
 
   const post = (path, body) =>
-    fetch(`${base}${path}`, {
+    fetchRetry(`${base}${path}`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ clientKey: config.captchaKey, ...body })
+      body: JSON.stringify({ clientKey: config.captchaKey, ...body }),
+      ms: 20000,
+      retries: 1
     }).then((r) => r.json());
 
   const c = await post('/createTask', { task });
@@ -156,12 +163,15 @@ async function taskProvider(base, taskType, rqdataStyle, { sitekey, pageurl, rqd
 }
 
 /**
- * NoneCap。プリフライト → POST /v1/solves（?wait）→ 202 のときだけ GET ポーリング。
+ * NoneCap。プリフライト（既定は非致命）→ POST /v1/solves（?wait）→ 202 のときだけ GET ポーリング。
  * 失敗 solve は課金されないので再試行は安全。
  */
 async function noneCap({ sitekey, pageurl, rqdata, userAgent, timeout }) {
   const pf = await nonecapPreflight();
-  if (!pf.ok) throw new Error(`nonecap preflight 失敗: ${pf.error}`);
+  if (!pf.ok) {
+    if (config.captchaPreflightFatal) throw new Error(`nonecap preflight 失敗: ${pf.error}`);
+    console.warn(`[captcha] preflight NG（続行）: ${pf.error}`);
+  }
   if (!sitekey) throw new Error('nonecap: sitekey が空（Discord の 400 応答を確認）');
 
   const base = baseUrl();
@@ -209,11 +219,12 @@ async function noneCap({ sitekey, pageurl, rqdata, userAgent, timeout }) {
     for (let i = 0; i < 4; i++) {
       let res;
       try {
-        res = await fetch(`${base}/v1/solves?wait=${waitParam()}`, {
+        res = await fetchRetry(`${base}/v1/solves?wait=${waitParam()}`, {
           method: 'POST',
           headers,
           body: JSON.stringify(bodyFor(proxy)),
-          signal: AbortSignal.timeout(Math.max(left(), 15000))
+          ms: Math.max(left(), 20000),
+          retries: 1
         });
       } catch (e) {
         if (i === 3) throw new Error(`nonecap submit 到達不可 (${errCode(e)})`);
@@ -246,14 +257,20 @@ async function noneCap({ sitekey, pageurl, rqdata, userAgent, timeout }) {
 
   while (solve.status === 'pending' || solve.status === 'solving') {
     if (Date.now() >= deadline) {
-      fetch(`${base}/v1/solves/${solve.id}`, { method: 'DELETE', headers }).catch(() => {});
+      fetchRetry(`${base}/v1/solves/${solve.id}`, { method: 'DELETE', headers, retries: 0 }).catch(
+        () => {}
+      );
       throw new Error(`nonecap timeout (${solve.status})`);
     }
     await sleep(Math.min(2000, left() || 1));
 
     let res;
     try {
-      res = await fetch(`${base}/v1/solves/${solve.id}?wait=${waitParam(20)}`, { headers });
+      res = await fetchRetry(`${base}/v1/solves/${solve.id}?wait=${waitParam(20)}`, {
+        headers,
+        ms: 30000,
+        retries: 1
+      });
     } catch (e) {
       if (Date.now() >= deadline) throw new Error(`nonecap poll 到達不可 (${errCode(e)})`);
       continue;
