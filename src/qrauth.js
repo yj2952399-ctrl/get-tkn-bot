@@ -4,10 +4,11 @@
  *  - solveHcaptcha の戻り値は { token, respKey }
  *  - captcha 解決失敗で即 return せず、MAX_CAPTCHA_SOLVES まで粘る
  *    （次の 400 で新しい rqdata が来るので、そこで解き直す）
- *  - pageurl は https://discord.com/login（sitekey が載る実ページ）
+ *  - pageurl は既定 https://discord.com/login（CAPTCHA_PAGEURL で変更可）
  *  - 取得トークンはログイン時と同じコンテキスト（x-fingerprint / クッキー）で検証
  *  - 401 は反映待ちがあるのでバックオフして再確認、それでも駄目なら再承認待ちへ
- *  - captcha は rqtoken だけ保持し、rqdata / captcha_session_id は毎回の 400 で更新
+ *  - captcha_session_id は毎回の 400 の値だけを使う（古い値を引きずらない）
+ *  - 400 の本文をログに残す（captcha_key の中身で拒否理由が分かる）
  *  - 429 は retry-after を待って同一 ticket で粘る
  *  - RA_PROXY 設定時は WS もログイン POST もプロキシ経由
  */
@@ -21,13 +22,14 @@ import { buildLoginHeaders } from './clientctx.js';
 const WS_URL = 'wss://remote-auth-gateway.discord.gg/?v=2&encoding=json';
 const LOGIN_URL = 'https://discord.com/api/v9/users/@me/remote-auth/login';
 const ME_URL = 'https://discord.com/api/v9/users/@me';
+const PAGEURL = process.env.CAPTCHA_PAGEURL || 'https://discord.com/login';
 const TTL = 5 * 60 * 1000;
 const INIT_TIMEOUT = 15 * 1000;
 const SCAN_TIMEOUT = 240 * 1000;
 const REAPPROVE_TIMEOUT = 180 * 1000;
 const LOGIN_BUDGET = 100 * 1000;
 const MAX_LOGIN_ATTEMPTS = 30;
-const MAX_CAPTCHA_SOLVES = 3;
+const MAX_CAPTCHA_SOLVES = 5;
 const MAX_TOKEN_RETRIES = 2;
 const VERIFY_DELAYS = [0, 800, 1800, 3500, 6000];
 const UA =
@@ -358,11 +360,15 @@ export async function startFlow({ onDone, onEvent } = {}) {
         j.captcha_key.includes('captcha-required')
       ) {
         flow.lastLoginError = 'captcha';
-        emit('login-fail', `400 captcha-required (solve=${solves})`);
+        emit(
+          'login-fail',
+          `400 captcha-required (solve=${solves}) ${body.slice(0, 220)}`
+        );
 
         const rqtoken = j.captcha_rqtoken || captcha?.captcha_rqtoken || null;
         if (j.captcha_rqdata) flow.captchaRqdata = j.captcha_rqdata;
-        if (j.captcha_session_id) flow.captchaSessionId = j.captcha_session_id;
+        // 古い session id を引きずらない（今回の 400 に無ければ捨てる）
+        flow.captchaSessionId = j.captcha_session_id || null;
 
         if (!captchaEnabled()) {
           emit('captcha-skip', 'CAPTCHA_PROVIDER / CAPTCHA_API_KEY 未設定');
@@ -381,7 +387,7 @@ export async function startFlow({ onDone, onEvent } = {}) {
         try {
           sol = await solveHcaptcha({
             sitekey: j.captcha_sitekey,
-            pageurl: 'https://discord.com/login',
+            pageurl: PAGEURL,
             rqdata: j.captcha_rqdata || flow.captchaRqdata,
             userAgent: UA
           });
@@ -405,11 +411,18 @@ export async function startFlow({ onDone, onEvent } = {}) {
         captcha = {
           captcha_key: sol.token,
           ...(rqtoken ? { captcha_rqtoken: rqtoken } : {}),
-          ...(flow.captchaSessionId ? { captcha_session_id: flow.captchaSessionId } : {}),
+          ...(j.captcha_session_id ? { captcha_session_id: j.captcha_session_id } : {}),
           ...(j.captcha_rqdata ? { captcha_rqdata: j.captcha_rqdata } : {})
         };
         until = Math.max(until, Date.now() + 60000);
         continue;
+      }
+
+      /* 400 でも captcha-required でない場合は理由を残す */
+      if (r.status === 400 && j?.captcha_key) {
+        flow.lastLoginError = `400:${j.captcha_key.join(',')}`;
+        emit('login-fail', `400 ${body.slice(0, 300)}`);
+        return null;
       }
 
       flow.lastLoginError = String(r.status);
