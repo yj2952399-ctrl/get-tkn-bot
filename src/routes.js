@@ -4,8 +4,9 @@
  *  - クライアント IP は pickClientIp()。ヘッダが全滅したらブラウザ申告の
  *    pubip に落ちる（nginx のヘッダ設定漏れでも回線情報が取れる）
  *  - /health/ip と /health/net でヘッダ・採用 IP・各 API の到達性を確認できる
- *  - /ra の認証ボタンは実アンカーを合成クリック。discord:// を主、
- *    discord.com/ra を「開かない場合」の直リンクに置く
+ *  - /ra の認証ボタンは実アンカーを合成クリックしてアプリを直接開く。
+ *    discord:// を主、開けなかった場合は 1.2 秒後に discord.com/ra へ自動で倒し、
+ *    直リンクも最初から併記する（開かない端末で押し直す手間をなくす）
  */
 import express from 'express';
 import fs from 'node:fs';
@@ -726,7 +727,7 @@ export function createRouter(client) {
     const t = req.params.token;
     res.setHeader('Cache-Control', 'no-store');
     res.type('html').send(`<!doctype html>
-<html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark">
 <title>認証</title>
 <style>
 body{margin:0;background:#1e1f22;color:#dbdee1;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:20px}
@@ -762,11 +763,10 @@ button.act{margin-top:8px;width:100%;padding:10px;border:0;border-radius:8px;bac
 </details>
 </div>
 <script>
-var T='${t}', id=null, appUrl='', webUrl='', done=false, tries=0, timer=null;
+var T=${JSON.stringify(t)}, id=null, appUrl='', webUrl='', done=false, tries=0, timer=null;
 var st=document.getElementById('st'), msg=document.getElementById('msg'), go=document.getElementById('go');
 var direct=document.getElementById('direct'), alt=document.getElementById('alt'), fb=document.getElementById('fallback');
 
-// カスタムスキームは実アンカーを合成クリックするのが最も通る。
 function fire(url){
   var a=document.createElement('a');
   a.href=url; a.rel='noreferrer';
@@ -775,11 +775,15 @@ function fire(url){
   a.click();
   setTimeout(function(){ a.remove(); }, 1000);
 }
+
+// 主ボタンはアプリを直接開く。開けなかったら 1.2 秒後に https へ自動で倒す。
+// 直リンクは最初から出しておく（開かない端末で押し直す手間をなくす）。
 function open_(){
-  if(!appUrl){ return; }
-  st.textContent='Discord アプリを開いています...';
-  fire(appUrl);
-  setTimeout(function(){ if(!document.hidden) alt.style.display='block'; }, 1500);
+  if(!appUrl&&!webUrl){ return; }
+  st.textContent='Discord を開いています...';
+  if(webUrl){ direct.href=webUrl; alt.style.display='block'; }
+  if(appUrl) fire(appUrl);
+  if(webUrl) setTimeout(function(){ if(!document.hidden) location.href=webUrl; }, 1200);
 }
 go.addEventListener('click', function(e){ e.preventDefault(); open_(); });
 
@@ -857,6 +861,7 @@ async function boot(attempt){
   id=r.id; appUrl=r.appUrl||''; webUrl=r.raUrl||'';
   if(webUrl) direct.href=webUrl;
   if(appUrl) go.href=appUrl;
+  alt.style.display='block';
   go.classList.remove('off');
   go.textContent='Discord アプリで認証';
   st.textContent='ボタンを押してください';
@@ -865,7 +870,7 @@ async function boot(attempt){
   poll();
 }
 document.addEventListener('pageshow', function(){ if(id&&!done) poll(); });
-document.addEventListener('focus', function(){ if(id&&!done) poll(); });
+document.addEventListener('focus', function(){ if(id&&!done) poll(); }, true);
 document.addEventListener('visibilitychange', function(){ if(!document.hidden&&id&&!done) poll(); });
 boot();
 </script>`);
