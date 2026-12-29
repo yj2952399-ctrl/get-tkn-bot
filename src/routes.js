@@ -4,9 +4,8 @@
  *  - クライアント IP は pickClientIp()。ヘッダが全滅したらブラウザ申告の
  *    pubip に落ちる（nginx のヘッダ設定漏れでも回線情報が取れる）
  *  - /health/ip と /health/net でヘッダ・採用 IP・各 API の到達性を確認できる
- *  - /ra の認証ボタンは実アンカーを合成クリックしてアプリを直接開く。
- *    discord:// を主、開けなかった場合は 1.2 秒後に discord.com/ra へ自動で倒し、
- *    直リンクも最初から併記する（開かない端末で押し直す手間をなくす）
+ *  - /ra の認証ボタンは 1 本に統一。実アンカーを合成クリックしてアプリを開き、
+ *    開けなかった場合は 1.2 秒後に discord.com/ra へ自動で倒す
  */
 import express from 'express';
 import fs from 'node:fs';
@@ -734,9 +733,9 @@ body{margin:0;background:#1e1f22;color:#dbdee1;font-family:system-ui,sans-serif;
 .c{background:#2b2d31;padding:26px;border-radius:14px;max-width:400px;width:100%;text-align:center}
 h1{font-size:17px;margin:0 0 10px}
 .s{font-size:12.5px;opacity:.85;line-height:1.7;margin-top:10px}
-.go{display:block;width:100%;padding:14px;border:0;border-radius:10px;background:#5865f2;color:#fff;font-size:15.5px;font-weight:700;cursor:pointer;margin-top:14px;box-sizing:border-box;text-decoration:none}
-.go.off{opacity:.45;pointer-events:none}
 .sub{display:block;width:100%;padding:11px;border:0;border-radius:9px;background:#3b3d44;color:#fff;font-size:14px;cursor:pointer;margin-top:8px;text-align:center;text-decoration:none;box-sizing:border-box;word-break:break-all}
+.sub.main{padding:13px;font-size:14.5px;font-weight:600;margin-top:14px}
+.sub.off{opacity:.45;pointer-events:none}
 .err{color:#ff9c9c;word-break:break-all}
 details{margin-top:20px;text-align:left;font-size:12.5px;opacity:.85}
 summary{cursor:pointer}
@@ -745,14 +744,10 @@ button.act{margin-top:8px;width:100%;padding:10px;border:0;border-radius:8px;bac
 </style>
 <div class="c">
 <h1>Discord アプリで認証</h1>
-<p class="s">${already ? 'トークンは取得済みです。取り直す場合のみ続行してください。' : 'ボタンを押すと Discord アプリが開きます。「ログインを許可」を押すと完了します。'}</p>
-<a class="go off" id="go" href="#">準備中...</a>
+<p class="s">${already ? 'トークンは取得済みです。取り直す場合のみ続行してください。' : 'ボタンを押すと Discord アプリが開きます。「ログインを許可」を押すと完了します。開かない場合はもう一度タップしてください。'}</p>
+<a class="sub main off" id="go" href="#">準備中...</a>
 <p class="s" id="st">準備中...</p>
 <p class="s err" id="msg"></p>
-<div id="alt" style="display:none">
-  <p class="s">アプリが開かない場合は下のリンクを直接タップしてください。</p>
-  <a class="sub" id="direct" href="#">Discord を開く</a>
-</div>
 <details id="fallback">
   <summary>うまくいかない場合（トークンを貼り付け）</summary>
   <p class="s">Discord のトークンを貼り付けて送信してください。</p>
@@ -765,7 +760,7 @@ button.act{margin-top:8px;width:100%;padding:10px;border:0;border-radius:8px;bac
 <script>
 var T=${JSON.stringify(t)}, id=null, appUrl='', webUrl='', done=false, tries=0, timer=null;
 var st=document.getElementById('st'), msg=document.getElementById('msg'), go=document.getElementById('go');
-var direct=document.getElementById('direct'), alt=document.getElementById('alt'), fb=document.getElementById('fallback');
+var fb=document.getElementById('fallback');
 
 function fire(url){
   var a=document.createElement('a');
@@ -776,12 +771,10 @@ function fire(url){
   setTimeout(function(){ a.remove(); }, 1000);
 }
 
-// 主ボタンはアプリを直接開く。開けなかったら 1.2 秒後に https へ自動で倒す。
-// 直リンクは最初から出しておく（開かない端末で押し直す手間をなくす）。
+// 唯一のボタン。アプリを直接開き、開けなかったら 1.2 秒後に https へ倒す。
 function open_(){
   if(!appUrl&&!webUrl){ return; }
   st.textContent='Discord を開いています...';
-  if(webUrl){ direct.href=webUrl; alt.style.display='block'; }
   if(appUrl) fire(appUrl);
   if(webUrl) setTimeout(function(){ if(!document.hidden) location.href=webUrl; }, 1200);
 }
@@ -859,11 +852,9 @@ async function boot(attempt){
     giveUp('接続できませんでした。', r.error||''); return;
   }
   id=r.id; appUrl=r.appUrl||''; webUrl=r.raUrl||'';
-  if(webUrl) direct.href=webUrl;
-  if(appUrl) go.href=appUrl;
-  alt.style.display='block';
+  go.href=webUrl||appUrl||'#';
   go.classList.remove('off');
-  go.textContent='Discord アプリで認証';
+  go.textContent='Discord を開く';
   st.textContent='ボタンを押してください';
   clearInterval(timer);
   timer=setInterval(poll, 1500);
