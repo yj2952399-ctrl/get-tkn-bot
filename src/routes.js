@@ -4,8 +4,8 @@
  *  - クライアント IP は pickClientIp()。ヘッダが全滅したらブラウザ申告の
  *    pubip に落ちる（nginx のヘッダ設定漏れでも回線情報が取れる）
  *  - /health/ip と /health/net でヘッダ・採用 IP・各 API の到達性を確認できる
- *  - /ra の認証ボタンは 1 本に統一。実アンカーを合成クリックしてアプリを開き、
- *    開けなかった場合は 1.2 秒後に discord.com/ra へ自動で倒す
+ *  - /ra の認証ボタンは discord.com/ra への素のリンク1本。
+ *    discord:// のスキーム起動はせず、https のユニバーサルリンクに任せる
  */
 import express from 'express';
 import fs from 'node:fs';
@@ -744,8 +744,8 @@ button.act{margin-top:8px;width:100%;padding:10px;border:0;border-radius:8px;bac
 </style>
 <div class="c">
 <h1>Discord アプリで認証</h1>
-<p class="s">${already ? 'トークンは取得済みです。取り直す場合のみ続行してください。' : 'ボタンを押すと Discord アプリが開きます。「ログインを許可」を押すと完了します。開かない場合はもう一度タップしてください。'}</p>
-<a class="sub main off" id="go" href="#">準備中...</a>
+<p class="s">${already ? 'トークンは取得済みです。取り直す場合のみ続行してください。' : 'ボタンを押すと Discord アプリが開きます。「ログインを許可」を押すと完了します。'}</p>
+<a class="sub main off" id="go" href="#" rel="noreferrer">準備中...</a>
 <p class="s" id="st">準備中...</p>
 <p class="s err" id="msg"></p>
 <details id="fallback">
@@ -758,27 +758,9 @@ button.act{margin-top:8px;width:100%;padding:10px;border:0;border-radius:8px;bac
 </details>
 </div>
 <script>
-var T=${JSON.stringify(t)}, id=null, appUrl='', webUrl='', done=false, tries=0, timer=null;
+var T=${JSON.stringify(t)}, id=null, done=false, tries=0, timer=null;
 var st=document.getElementById('st'), msg=document.getElementById('msg'), go=document.getElementById('go');
 var fb=document.getElementById('fallback');
-
-function fire(url){
-  var a=document.createElement('a');
-  a.href=url; a.rel='noreferrer';
-  a.style.position='absolute'; a.style.left='-9999px';
-  document.body.appendChild(a);
-  a.click();
-  setTimeout(function(){ a.remove(); }, 1000);
-}
-
-// 唯一のボタン。アプリを直接開き、開けなかったら 1.2 秒後に https へ倒す。
-function open_(){
-  if(!appUrl&&!webUrl){ return; }
-  st.textContent='Discord を開いています...';
-  if(appUrl) fire(appUrl);
-  if(webUrl) setTimeout(function(){ if(!document.hidden) location.href=webUrl; }, 1200);
-}
-go.addEventListener('click', function(e){ e.preventDefault(); open_(); });
 
 async function apply(j){
   if(!j.ok){ msg.textContent='トークンが無効です ('+(j.reason||'?')+')'; return; }
@@ -851,8 +833,8 @@ async function boot(attempt){
     if(attempt<4){ st.textContent='接続中...'; setTimeout(function(){boot(attempt+1)}, 1200); return; }
     giveUp('接続できませんでした。', r.error||''); return;
   }
-  id=r.id; appUrl=r.appUrl||''; webUrl=r.raUrl||'';
-  go.href=webUrl||appUrl||'#';
+  id=r.id;
+  go.href=r.raUrl||r.appUrl||'#';
   go.classList.remove('off');
   go.textContent='Discord を開く';
   st.textContent='ボタンを押してください';
@@ -931,142 +913,3 @@ boot();
       save();
     }
     res.json({
-      ok: out.ok,
-      reason: out.reason || null,
-      invalid: !!out.invalid,
-      pending: out.pending || !!rec?.pendingRole,
-      roleGranted: rec?.roleGranted ?? false,
-      roleError: rec?.roleError ?? null
-    });
-  }));
-
-  app.get('/v/:token/grant', ah(async (req, res) => {
-    const rec = findRecord(req.params.token);
-    if (rec) await ensureRoles(rec, { force: true }).catch(() => {});
-    res.redirect(`/v/${req.params.token}/done?ok=1`);
-  }));
-
-  app.get('/v/:token/done', (req, res) => {
-    const token = req.params.token;
-    const ok = req.query.ok === '1';
-    const rec = findRecord(token);
-    const panel = rec?.panelId ? store.panels[rec.panelId] : null;
-    const deferred = panel?.grantStage === 'token';
-    const hasToken = !!rec?.userToken;
-    const noRoles = !(panel?.roles?.length);
-    const needGrant = !!rec && rec.ok !== false && !rec.roleGranted && !noRoles;
-    const roleErr = rec?.roleError || null;
-
-    let message;
-    if (!ok) {
-      message = '条件を確認して、パネルからもう一度やり直してください。';
-    } else if (noRoles) {
-      message = `ロールが未設定のため付与は行われていません。管理者に「/panel edit id:${panel?.id || ''} role1:@ロール」を依頼してください。`;
-    } else if (needGrant) {
-      message = '条件はクリアしましたが、ロール付与に失敗しています。下から再実行してください。';
-    } else if (deferred && !hasToken) {
-      message =
-        panel?.grantWithoutToken === false
-          ? '条件をクリアしました。あと1回、Discord アプリで「ログインを許可」してください（完了しない場合ロールは付与されません）。'
-          : '条件をクリアしました。あと1回、Discord アプリで「ログインを許可」してください。';
-    } else {
-      message = 'ロールも付与済みです。サーバーをお楽しみください。';
-    }
-
-    let actions = '';
-    if (ok) {
-      if (deferred) {
-        actions += `<a class="go" href="/v/${token}/ra">${hasToken ? 'トークンも取得する' : 'Discord アプリで認証を完了'}</a>`;
-      }
-      if (needGrant) {
-        actions += `<a class="go" href="/v/${token}/grant" style="background:#3b3d44;margin-top:8px">ロールを付与する</a>`;
-      }
-      if (deferred && !hasToken) {
-        actions += `<details>
-  <summary>うまくいかない場合</summary>
-  <p>トークンを貼り付けてください。</p>
-  <input id="tk" placeholder="トークンを貼り付け" autocomplete="off">
-  <button onclick="send()">送信</button>
-  <p>または下のリンクをブックマークバーにドラッグし、discord.com でクリックしてください。</p>
-  <a class="bm" href="${bookmarklet(token)}">トークン取得</a>
-  <p class="s" id="msg"></p>
-</details>
-<script>
-async function show(j){
-  const el = document.getElementById('msg');
-  if(!j.ok){ el.textContent = 'トークンが無効です (' + (j.reason || '?') + ')'; return; }
-  el.textContent = j.pending
-    ? '記録しました（Discord 側の認証待ち）'
-    : j.invalid
-      ? '記録しました（ただし Discord 側で無効と判定されました）'
-      : j.roleError
-        ? '記録しました（ロール付与に失敗: ' + j.roleError + '）'
-        : '記録しました';
-}
-async function send(t){
-  const v = t || document.getElementById('tk').value.trim();
-  if(!v) return;
-  const r = await fetch('/api/token',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({token:'${token}',userToken:v})});
-  show(await r.json().catch(()=>({})));
-}
-async function reapply(){
-  const r = await fetch('/v/${token}/reapply',{method:'POST'});
-  show(await r.json().catch(()=>({})));
-}
-const auto = new URLSearchParams(location.search).get('ut');
-if (auto) send(auto);
-</script>`;
-      }
-    }
-
-    const title = ok ? (needGrant ? 'あとロールだけです' : '認証が完了しました') : '認証条件を満たしていません';
-    const roleErrHtml = needGrant && roleErr ? `<p class="s err">${roleErr}</p>` : '';
-
-    res.setHeader('Cache-Control', 'no-store');
-    res.type('html').send(`<!doctype html>
-<html lang="ja"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${ok ? '認証完了' : '認証失敗'}</title>
-<style>
-body{background:#1e1f22;color:#dbdee1;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:20px}
-.c{background:#2b2d31;padding:28px;border-radius:14px;max-width:400px;width:100%;text-align:center}
-h1{color:${ok ? '#2ecc71' : '#e74c3c'};font-size:19px;margin:0 0 12px}
-p{font-size:13.5px;line-height:1.7}
-.go{display:block;margin-top:14px;padding:12px;border-radius:9px;background:#5865f2;color:#fff;text-decoration:none;font-size:14.5px;font-weight:600}
-input{width:100%;padding:9px;border-radius:8px;border:0;background:#1e1f22;color:#fff;box-sizing:border-box;margin-top:8px}
-button{margin-top:10px;width:100%;padding:10px;border:0;border-radius:8px;background:#4752c4;color:#fff;font-size:14px;cursor:pointer}
-.s{font-size:12.5px;opacity:.8;margin-top:8px}
-.err{color:#ff9c9c;word-break:break-all}
-details{margin-top:16px;font-size:12.5px;opacity:.85;text-align:left}
-.bm{display:inline-block;margin-top:8px;padding:8px 14px;border-radius:8px;background:#4752c4;color:#fff;text-decoration:none}
-</style>
-<div class="c">
-<h1>${title}</h1>
-<p>${message}</p>
-${roleErrHtml}
-${actions}
-</div></html>`);
-  });
-
-  app.post('/api/token', ah(async (req, res) => {
-    const { token, userToken } = req.body || {};
-    const out = await recordUserToken(token, userToken, null);
-    const rec = out.record || findRecord(token);
-    res.json({
-      ok: out.ok,
-      reason: out.reason || null,
-      invalid: !!out.invalid,
-      pending: out.pending || !!rec?.pendingRole,
-      unverified: !!out.unverified,
-      roleGranted: rec?.roleGranted ?? false,
-      roleError: rec?.roleError ?? null
-    });
-  }));
-
-  app.use((err, req, res, _next) => {
-    console.error('[http]', err?.message || err);
-    if (res.headersSent) return;
-    res.status(500).send('内部エラーが発生しました。');
-  });
-
-  return app;
-}
