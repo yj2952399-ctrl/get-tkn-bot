@@ -6,6 +6,8 @@
  *  - /health/ip と /health/net でヘッダ・採用 IP・各 API の到達性を確認できる
  *  - /ra は public/ra.html を読み込み、{{LEAD}} {{TOKEN}} {{BOOKMARKLET}} を差し替える
  *    （HTML を JS のテンプレートリテラルに埋めると閉じ忘れで構文エラーになりやすい）
+ *  - describeFlowEvent は qrauth.js のイベントを日本語に落とす。
+ *    ticket-spent / captcha-service は「もう一度許可」を促す行動可能な文言にする
  */
 import express from 'express';
 import fs from 'node:fs';
@@ -97,7 +99,17 @@ function describeFlowEvent(kind, detail) {
     case 'login-dup':
       return { lv: 'debug', text: '… pending_login を重複受信したため無視' };
     case 'login-retry-wait':
-      return { lv: 'warn', text: `🔁 もう一度「ログインを許可」を押してください（理由: \`${d}\`）` };
+      return {
+        lv: 'warn',
+        text: `🔁 Discord アプリでもう一度「ログインを許可」を押してください（理由: \`${d}\`）`
+      };
+    case 'ticket-spent':
+      return {
+        lv: 'warn',
+        text: '🎫 チケットが消費されました（Discord 側の仕様）→ アプリでもう一度「ログインを許可」してください'
+      };
+    case 'captcha-service':
+      return { lv: 'warn', text: `🧩 hCaptcha 以外の captcha が要求されました（${d}）→ 再承認待ちに戻します` };
     case 'token-verify':
       return { lv: 'info', text: `🔎 取得したトークンを検証しています（${d}）` };
     case 'token-ok':
