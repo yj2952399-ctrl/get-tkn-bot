@@ -2,12 +2,17 @@
  * リモート認証（別デバイス承認）フロー。
  *
  *  - solveHcaptcha の戻り値は { token, respKey }
- *  - captcha 解決失敗で即 return せず、MAX_CAPTCHA_SOLVES まで粘る
- *    （次の 400 で新しい rqdata が来るので、そこで解き直す）
+ *  - 2026-12 以降、Discord は最初の POST で ticket を消費する。
+ *    そのため captcha 解決後の同一 ticket 再送は「1回だけ」試し、
+ *    404 / 20042（ticket 消費済み）が返ったら即座に再承認待ちへ移る
+ *    （無駄な再解決で課金と時間を消費しない）
+ *  - captcha の答えはヘッダで送る（クライアントの interceptResponse と同じ）
+ *      X-Captcha-Key / X-Captcha-Rqtoken / X-Captcha-Session-Id
+ *  - captcha_session_id は「今回の 400 に付いてきた値」を solve 時のローカルに固定して送る
+ *  - captcha_service が hcaptcha 以外（turnstile 等）ならソルバーに投げず再承認待ちへ
  *  - pageurl は既定 https://discord.com/login（CAPTCHA_PAGEURL で変更可）
  *  - 取得トークンはログイン時と同じコンテキスト（x-fingerprint / クッキー）で検証
  *  - 401 は反映待ちがあるのでバックオフして再確認、それでも駄目なら再承認待ちへ
- *  - captcha_session_id は毎回の 400 の値だけを使う（古い値を引きずらない）
  *  - 400 の本文をログに残す（captcha_key の中身で拒否理由が分かる）
  *  - 429 は retry-after を待って同一 ticket で粘る
  *  - RA_PROXY 設定時は WS もログイン POST もプロキシ経由
@@ -29,7 +34,7 @@ const SCAN_TIMEOUT = 240 * 1000;
 const REAPPROVE_TIMEOUT = 180 * 1000;
 const LOGIN_BUDGET = 100 * 1000;
 const MAX_LOGIN_ATTEMPTS = 30;
-const MAX_CAPTCHA_SOLVES = 5;
+const MAX_CAPTCHA_SOLVES = 3;
 const MAX_TOKEN_RETRIES = 2;
 const VERIFY_DELAYS = [0, 800, 1800, 3500, 6000];
 const UA =
@@ -98,12 +103,22 @@ const openSocket = () =>
     perMessageDeflate: false
   });
 
-const loginFetch = async (ticket, extra) => {
+/**
+ * ticket 交換。captcha の答えは「ヘッダ」で送る（body は ticket だけ）。
+ * クライアントの interceptResponse と同じ形にして、Discord 側で
+ * チケットと captcha が同一リクエストとして紐付くようにする。
+ */
+const loginFetch = async (ticket, c) => {
   const headers = await buildLoginHeaders(fetchDispatcher).catch(FALLBACK_HEADERS);
+  if (c?.key) {
+    headers['x-captcha-key'] = c.key;
+    if (c.rqtoken) headers['x-captcha-rqtoken'] = c.rqtoken;
+    if (c.sessionId) headers['x-captcha-session-id'] = c.sessionId;
+  }
   return fetch(LOGIN_URL, {
     method: 'POST',
     headers,
-    body: JSON.stringify({ ticket, ...(extra || {}) }),
+    body: JSON.stringify({ ticket }),
     ...(fetchDispatcher ? { dispatcher: fetchDispatcher } : {})
   });
 };
@@ -300,14 +315,20 @@ export async function startFlow({ onDone, onEvent } = {}) {
   };
 
   /**
-   * ticket を叩く。captcha-required ならソルバーで解いて再送。
-   * 429 / 5xx / ネットワーク断は待って同じ ticket で再試行。
-   * 解決失敗でも即諦めず、次の 400 が返す新しい rqdata で解き直す。
+   * ticket を叩く。
+   *
+   *  - captcha-required ならソルバーで解き、ヘッダに載せて 1 回だけ再送する
+   *  - その再送が 404 / 20042 を返したら、ticket は消費済みなので
+   *    深追いせず null を返して再承認待ちに回す（新しい pending_login を待つ）
+   *  - captcha 解決自体が失敗した場合だけ、同じ ticket で解き直す
+   *    （未送信の ticket はまだ生きている）
+   *  - 429 / 5xx / ネットワーク断は待って同じ ticket で再試行
    */
   async function redeemTicket(ticket) {
     let until = Date.now() + LOGIN_BUDGET;
     let solves = 0;
     let captcha = null;
+    let captchaSent = false;
 
     for (let i = 1; i <= MAX_LOGIN_ATTEMPTS && Date.now() < until; i++) {
       emit('login-attempt', `${i}/${MAX_LOGIN_ATTEMPTS}`);
@@ -360,16 +381,13 @@ export async function startFlow({ onDone, onEvent } = {}) {
         j.captcha_key.includes('captcha-required')
       ) {
         flow.lastLoginError = 'captcha';
-        emit(
-          'login-fail',
-          `400 captcha-required (solve=${solves}) ${body.slice(0, 220)}`
-        );
+        emit('login-fail', `400 captcha-required (solve=${solves}) ${body.slice(0, 220)}`);
 
-        const rqtoken = j.captcha_rqtoken || captcha?.captcha_rqtoken || null;
-        if (j.captcha_rqdata) flow.captchaRqdata = j.captcha_rqdata;
-        // 古い session id を引きずらない（今回の 400 に無ければ捨てる）
-        flow.captchaSessionId = j.captcha_session_id || null;
-
+        const service = String(j.captcha_service || 'hcaptcha').toLowerCase();
+        if (service !== 'hcaptcha') {
+          emit('captcha-service', service);
+          return null;
+        }
         if (!captchaEnabled()) {
           emit('captcha-skip', 'CAPTCHA_PROVIDER / CAPTCHA_API_KEY 未設定');
           return null;
@@ -378,8 +396,14 @@ export async function startFlow({ onDone, onEvent } = {}) {
           emit('captcha-giveup', `${MAX_CAPTCHA_SOLVES}回失敗`);
           return null;
         }
-        solves++;
 
+        // 今回の 400 に付いてきた値だけで解く（古い session id を混ぜない）
+        const rqtoken = j.captcha_rqtoken || null;
+        const sessionId = j.captcha_session_id || flow.captchaSessionId || null;
+        if (j.captcha_session_id) flow.captchaSessionId = j.captcha_session_id;
+        if (j.captcha_rqdata) flow.captchaRqdata = j.captcha_rqdata;
+
+        solves++;
         arm(LOGIN_BUDGET + config.captchaTimeoutMs + 15000);
         emit('captcha-start', `${config.captchaProvider} #${solves}/${MAX_CAPTCHA_SOLVES}`);
 
@@ -396,6 +420,7 @@ export async function startFlow({ onDone, onEvent } = {}) {
           flow.lastCaptcha = String(e?.message || e);
           emit('captcha-fail', flow.lastCaptcha);
           captcha = null;
+          captchaSent = false;
           await sleep(1200);
           continue;
         }
@@ -404,17 +429,26 @@ export async function startFlow({ onDone, onEvent } = {}) {
           flow.lastLoginError = 'captcha-fail';
           emit('captcha-fail', 'empty token');
           captcha = null;
+          captchaSent = false;
           continue;
         }
 
         emit('captcha-ok', `key=${sol.token.length}${sol.respKey ? ' +resp_key' : ''}`);
-        captcha = {
-          captcha_key: sol.token,
-          ...(rqtoken ? { captcha_rqtoken: rqtoken } : {}),
-          ...(j.captcha_session_id ? { captcha_session_id: j.captcha_session_id } : {}),
-          ...(j.captcha_rqdata ? { captcha_rqdata: j.captcha_rqdata } : {})
-        };
-        until = Math.max(until, Date.now() + 60000);
+        captcha = { key: sol.token, rqtoken, sessionId };
+        captchaSent = true;
+        until = Math.max(until, Date.now() + 45000);
+        continue;
+      }
+
+      /* --- ticket 消費済み / 無効 ticket --- */
+      if (r.status === 404 || j?.code === 20042) {
+        flow.lastLoginError = captchaSent ? 'ticket-spent' : 'invalid-ticket';
+        emit(captchaSent ? 'ticket-spent' : 'login-fail', `${r.status} ${body.slice(0, 200)}`);
+        // captcha を送った後の 404 は ticket が焼き切れている。
+        // 同じ ticket を叩き続けても新しい pending_login は来ないので即抜ける。
+        if (captchaSent) return null;
+        if (i >= 3) return null;
+        await sleep(800);
         continue;
       }
 
@@ -527,6 +561,8 @@ export async function startFlow({ onDone, onEvent } = {}) {
         if (flow.state === 'finalizing' || flow.state === 'done' || flow.state === 'error') break;
 
         if (!token) {
+          // ticket 消費済み / captcha 失敗は「アプリでもう一度許可」が唯一の復帰路。
+          // 待機中に届く新しい pending_login は上の重複ガードを通る（loginStarted=false）。
           waitReapprove(flow.lastLoginError || 'unknown');
           return;
         }
